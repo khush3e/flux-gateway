@@ -1,0 +1,71 @@
+#ifndef CONFIG_H
+#define CONFIG_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* ── Per-backend entry ──────────────────────────────────────────────────────
+ * Phase 2: host + port only (others are zero/false — safe defaults)
+ * Phase 4: weight, active_connections used by lb_select_backend()
+ * Phase 5: healthy, consecutive_failures used by health checker
+ * Phase 6: bytes_in, bytes_out used by stats reporter
+ */
+typedef struct {
+    char     host[256];
+    int      port;
+
+    /* Load balancing (Phase 4) */
+    int      weight;              // default 1
+    int      active_connections;  // incremented on connect, decremented on close
+
+    /* Health (Phase 5) */
+    bool     healthy;             // default true
+    int      consecutive_failures;
+
+    /* Stats (Phase 6) */
+    uint64_t bytes_in;
+    uint64_t bytes_out;
+    uint64_t total_connections;
+} backend;
+
+/* ── Per-service config ─────────────────────────────────────────────────────
+ * Phase 2: backends[0] only, strategy ignored
+ * Phase 4: backend_count > 1, strategy used by lb_select_backend()
+ * Phase 5: health_interval, health_timeout, thresholds used by health.c
+ */
+typedef enum {
+    LB_ROUND_ROBIN = 0,   // default
+    LB_LEAST_CONN,
+    LB_WEIGHTED_RR,
+} lb_strategy;
+
+typedef struct {
+    char        name[64];
+    char        listen_host[256];
+    int         listen_port;
+
+    /* Backend pool (Phase 2 populates [0], Phase 4 adds more) */
+    backend    *backends;
+    int         backend_count;
+    int         lb_index;         // current round-robin cursor (Phase 4)
+    lb_strategy strategy;         // default LB_ROUND_ROBIN
+
+    /* Health check params (Phase 5) */
+    int         health_interval;  // seconds, default 5
+    int         health_timeout;   // seconds, default 2
+    int         unhealthy_threshold; // default 3
+    int         healthy_threshold;   // default 2
+} service_config;
+
+/* ── Top-level config ───────────────────────────────────────────────────── */
+typedef struct {
+    service_config *services;
+    int             service_count;
+    int             admin_port;   // Phase 6 stats endpoint, 0 = disabled
+} gateway_config;
+
+/* ── Functions ──────────────────────────────────────────────────────────── */
+gateway_config *config_load(const char *path);
+void config_free(gateway_config *cfg);
+
+#endif // CONFIG_H
