@@ -1,10 +1,39 @@
 /*
- * connection.h — Connection pair for bidirectional TCP relay.
- * Full implementation: Step 4.
+ * connection.h — Bidirectional TCP connection pair relay state and buffers.
+ *
+ * Each connection_pair_t tracks:
+ *   - client_fd and backend_fd
+ *   - c2b_buf: buffer for bytes moving Client -> Backend
+ *   - b2c_buf: buffer for bytes moving Backend -> Client
+ *   - connection lifecycle states (connecting, EOF handling)
  */
+
 #ifndef CONNECTION_H
 #define CONNECTION_H
 
-/* stub — replaced in Step 4 */
+#include "event_loop.h"
+#include <stddef.h>
+
+#define RELAY_BUF_SIZE 16384
+
+typedef struct connection_pair connection_pair_t;
+
+/**
+ * Allocate and initialize a connection pair between accepted @client_fd
+ * and newly initiated @backend_fd. Registers both file descriptors with @loop.
+ * Returns NULL on failure.
+ */
+connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd, int backend_is_connecting);
+
+/**
+ * Handle ready events triggered by the event loop for a specific descriptor
+ * (which could be client_fd or backend_fd inside the pair).
+ */
+void connection_on_event(connection_pair_t *pair, int fd, uint32_t events);
+
+/**
+ * Close both descriptors, unregister them from the event loop, and free memory.
+ */
+void connection_close(connection_pair_t *pair);
 
 #endif /* CONNECTION_H */
