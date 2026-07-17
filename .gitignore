@@ -1,0 +1,24 @@
+# Build output
+bin/
+*.o
+*.a
+*.so
+*.dylib
+
+# Debug / ASan builds
+*.dSYM/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor & IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
