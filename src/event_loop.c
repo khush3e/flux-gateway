@@ -31,10 +31,7 @@
 /* ═══════════════════════════════════════════════════════════════════════════
  *  Per-fd slot — stores user data alongside each registered descriptor
  * ═══════════════════════════════════════════════════════════════════════════ */
-typedef struct {
-    int   fd;     /* -1 = slot is free */
-    void *udata;
-} fd_slot_t;
+typedef fd_ctx_t fd_slot_t;
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  Concrete event_loop_t definition (hidden from callers via event_loop.h)
@@ -47,7 +44,7 @@ struct event_loop {
     /* Unified ready-event arrays — filled by event_loop_wait() */
     int      *ready_fds;
     uint32_t *ready_events;
-    void    **ready_udata;
+    fd_ctx_t **ready_ctx;
 
 #if USE_EPOLL
     int                 epfd;       /* epoll instance fd                 */
@@ -116,8 +113,8 @@ event_loop_t *event_loop_create(int max_fds) {
 
     loop->ready_fds    = malloc((size_t)max_fds * sizeof(int));
     loop->ready_events = malloc((size_t)max_fds * sizeof(uint32_t));
-    loop->ready_udata  = malloc((size_t)max_fds * sizeof(void *));
-    if (!loop->ready_fds || !loop->ready_events || !loop->ready_udata)
+    loop->ready_ctx  = malloc((size_t)max_fds * sizeof(fd_ctx_t *));
+    if (!loop->ready_fds || !loop->ready_events || !loop->ready_ctx)
         goto oom;
 
 #if USE_EPOLL
@@ -160,7 +157,7 @@ void event_loop_destroy(event_loop_t *loop) {
     free(loop->slots);
     free(loop->ready_fds);
     free(loop->ready_events);
-    free(loop->ready_udata);
+    free(loop->ready_ctx);
     free(loop);
 }
 
@@ -184,7 +181,7 @@ static int ensure_slot_cap(event_loop_t *loop, int fd) {
     return 0;
 }
 
-int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+int event_loop_add_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
     if (ensure_slot_cap(loop, fd) < 0) return -1;
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -193,13 +190,18 @@ int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
     if (epoll_ctl(loop->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
         perror("epoll_ctl ADD"); return -1;
     }
-    loop->slots[fd].fd    = fd;
-    loop->slots[fd].udata = udata;
+    loop->slots[fd].fd       = fd;
+    loop->slots[fd].handler  = handler;
+    loop->slots[fd].user_ctx = ctx;
     loop->nfds++;
     return 0;
 }
 
-int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+    return event_loop_add_fd(loop, fd, events, NULL, udata);
+}
+
+int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
     if (fd < 0 || fd >= loop->slot_cap || loop->slots[fd].fd < 0) return -1;
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -208,7 +210,8 @@ int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata) {
     if (epoll_ctl(loop->epfd, EPOLL_CTL_MOD, fd, &ev) < 0) {
         perror("epoll_ctl MOD"); return -1;
     }
-    loop->slots[fd].udata = udata;
+    loop->slots[fd].handler  = handler;
+    loop->slots[fd].user_ctx = ctx;
     return 0;
 }
 
@@ -217,8 +220,9 @@ int event_loop_del(event_loop_t *loop, int fd) {
     if (epoll_ctl(loop->epfd, EPOLL_CTL_DEL, fd, NULL) < 0) {
         perror("epoll_ctl DEL"); return -1;
     }
-    loop->slots[fd].fd    = -1;
-    loop->slots[fd].udata = NULL;
+    loop->slots[fd].fd       = -1;
+    loop->slots[fd].handler  = NULL;
+    loop->slots[fd].user_ctx = NULL;
     loop->nfds--;
     return 0;
 }
@@ -236,8 +240,8 @@ int event_loop_wait(event_loop_t *loop, int timeout_ms) {
         int efd = loop->ep_events[i].data.fd;
         loop->ready_fds[i]    = efd;
         loop->ready_events[i] = epoll_to_ev(loop->ep_events[i].events);
-        loop->ready_udata[i]  = (efd >= 0 && efd < loop->slot_cap)
-                                   ? loop->slots[efd].udata : NULL;
+        loop->ready_ctx[i]    = (efd >= 0 && efd < loop->slot_cap)
+                                   ? &loop->slots[efd] : NULL;
     }
     return n;
 }
@@ -261,7 +265,7 @@ static int free_slot(event_loop_t *loop) {
     return -1;
 }
 
-int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+int event_loop_add_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
     int idx = free_slot(loop);
     if (idx < 0) {
         fprintf(stderr, "event_loop: at capacity (%d fds)\n", loop->max_fds);
@@ -270,17 +274,23 @@ int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
     loop->pfds[idx].fd      = fd;
     loop->pfds[idx].events  = ev_to_poll(events);
     loop->pfds[idx].revents = 0;
-    loop->slots[idx].fd     = fd;
-    loop->slots[idx].udata  = udata;
+    loop->slots[idx].fd       = fd;
+    loop->slots[idx].handler  = handler;
+    loop->slots[idx].user_ctx = ctx;
     loop->nfds++;
     return 0;
 }
 
-int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+    return event_loop_add_fd(loop, fd, events, NULL, udata);
+}
+
+int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
     int idx = find_slot(loop, fd);
     if (idx < 0) return -1;
     loop->pfds[idx].events = ev_to_poll(events);
-    loop->slots[idx].udata = udata;
+    loop->slots[idx].handler  = handler;
+    loop->slots[idx].user_ctx = ctx;
     return 0;
 }
 
@@ -290,8 +300,9 @@ int event_loop_del(event_loop_t *loop, int fd) {
     loop->pfds[idx].fd      = -1;
     loop->pfds[idx].events  = 0;
     loop->pfds[idx].revents = 0;
-    loop->slots[idx].fd     = -1;
-    loop->slots[idx].udata  = NULL;
+    loop->slots[idx].fd       = -1;
+    loop->slots[idx].handler  = NULL;
+    loop->slots[idx].user_ctx = NULL;
     loop->nfds--;
     return 0;
 }
@@ -308,7 +319,7 @@ int event_loop_wait(event_loop_t *loop, int timeout_ms) {
         if (loop->pfds[i].revents == 0) continue;
         loop->ready_fds[r]    = loop->pfds[i].fd;
         loop->ready_events[r] = poll_to_ev(loop->pfds[i].revents);
-        loop->ready_udata[r]  = loop->slots[i].udata;
+        loop->ready_ctx[r]    = &loop->slots[i];
         r++;
     }
     loop->nready = r;
@@ -333,8 +344,8 @@ uint32_t event_loop_events(event_loop_t *loop, int i) {
     return (loop && i >= 0 && i < loop->nready) ? loop->ready_events[i] : 0;
 }
 
-void *event_loop_udata(event_loop_t *loop, int i) {
-    return (loop && i >= 0 && i < loop->nready) ? loop->ready_udata[i] : NULL;
+fd_ctx_t *event_loop_ctx(event_loop_t *loop, int i) {
+    return (loop && i >= 0 && i < loop->nready) ? loop->ready_ctx[i] : NULL;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
