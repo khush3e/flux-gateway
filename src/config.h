@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 
 /* ── Per-backend entry ──────────────────────────────────────────────────────
  * Phase 2: host + port only (others are zero/false — safe defaults)
@@ -21,6 +22,8 @@ typedef struct {
     /* Health (Phase 5) */
     bool     healthy;             // default true
     int      consecutive_failures;
+    int      consecutive_successes;
+    int      probe_fd;            // -1 = no probe in-flight, else the probe socket fd
 
     /* Stats (Phase 6) */
     uint64_t bytes_in;
@@ -51,10 +54,11 @@ typedef struct {
     lb_strategy strategy;         // default LB_ROUND_ROBIN
 
     /* Health check params (Phase 5) */
-    int         health_interval;  // seconds, default 5
-    int         health_timeout;   // seconds, default 2
-    int         unhealthy_threshold; // default 3
-    int         healthy_threshold;   // default 2
+    int             health_interval;  // seconds, default 5
+    int             health_timeout;   // seconds, default 2
+    int             unhealthy_threshold; // default 3
+    int             healthy_threshold;   // default 2
+    struct timespec last_health_tick; // monotonic time of last probe batch
 } service_config;
 
 /* ── Top-level config ───────────────────────────────────────────────────── */

@@ -9,6 +9,7 @@
 #include "connection.h"
 #include "net.h"
 #include "lb.h"
+#include "health.h"
 #include "log.h"
 
 #include <stdio.h>
@@ -160,6 +161,16 @@ int main(int argc, char *argv[]) {
         log_info("Service '%s' listening on %s:%d", svc->name, svc->listen_host, svc->listen_port);
     }
 
+    /* Start health checker — probes all backends on each service's interval */
+    health_checker_t *hc = health_checker_create(cfg, g_loop);
+    if (!hc) {
+        log_error("Failed to create health checker — exiting");
+        event_loop_destroy(g_loop);
+        config_free(cfg);
+        free(listen_fds);
+        return EXIT_FAILURE;
+    }
+
     log_info("Traffic Gateway started with %d services", cfg->service_count);
 
     /* Pure dispatcher loop */
@@ -181,9 +192,14 @@ int main(int argc, char *argv[]) {
                 connection_on_event((connection_pair_t *)ctx->user_ctx, ctx->fd, events);
             }
         }
+
+        /* Drive health probes — fires at most once per health_interval per service */
+        health_check_maybe_tick(hc);
     }
 
     log_info("Shutting down cleanly...");
+
+    health_checker_destroy(hc);
     
     for (int i = 0; i < cfg->service_count; i++) {
         if (listen_fds[i] >= 0) {
