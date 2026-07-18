@@ -6,6 +6,13 @@
  *   - c2b_buf: buffer for bytes moving Client -> Backend
  *   - b2c_buf: buffer for bytes moving Backend -> Client
  *   - connection lifecycle states (connecting, EOF handling)
+ *
+ * Phase 6: accepts a stats_t* for recording byte counts and connection events.
+ *   Pass NULL to disable stats recording (backward compatible).
+ *
+ * Phase 8: connection_pair_t is single-thread-owned; no locking needed.
+ *   stats_record_* calls are safe to make from any worker thread because
+ *   stats_t counters will become _Atomic in Phase 8.
  */
 
 #ifndef CONNECTION_H
@@ -14,6 +21,9 @@
 #include "event_loop.h"
 #include "config.h"
 #include <stddef.h>
+
+/* Forward declaration — avoids circular include with stats.h */
+typedef struct stats stats_t;
 
 #define RELAY_BUF_SIZE 16384
 
@@ -24,7 +34,9 @@ typedef struct connection_pair connection_pair_t;
  * and newly initiated @backend_fd. Registers both file descriptors with @loop.
  * Returns NULL on failure.
  */
-connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd, int backend_is_connecting, backend *b);
+connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd,
+                                     int backend_is_connecting, backend *b,
+                                     stats_t *stats);  /* Phase 6: pass NULL to disable stats */
 
 /**
  * Handle ready events triggered by the event loop for a specific descriptor

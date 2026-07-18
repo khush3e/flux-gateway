@@ -12,12 +12,14 @@
 #include "health.h"
 #include "log.h"
 #include "ratelimit.h"
+#include "stats.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>   /* Phase 6: time(NULL) for stats uptime */
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -31,9 +33,17 @@ static time_t g_drain_start = 0;
 
 static event_loop_t *g_loop = NULL;
 static gateway_config *g_cfg = NULL;
+static stats_t      *g_stats  = NULL;
 
+/*
+ * listener_ctx_t — Phase 6 wrapper so on_client_accept can reach both
+ * the service config and the stats instance without using extra globals.
+ * Phase 7 (hot-reload): extend this struct to carry a generation counter
+ * or a pointer to the new config to support seamless config swaps.
+ */
 typedef struct {
     service_config *svc;
+    stats_t        *stats;
     ratelimit_t    *rl;
 } listener_ctx_t;
 
@@ -41,8 +51,8 @@ static listener_ctx_t *g_listener_ctxs = NULL;
 static int *g_listen_fds = NULL;
 
 static void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s --config <path>\n", prog);
-    fprintf(stderr, "Example: %s --config gateway.conf\n", prog);
+    fprintf(stderr, "Usage: %s --config <path> [--log-level debug|info|warn|error] [--log-file <path>]\n", prog);
+    fprintf(stderr, "Example: %s --config gateway.conf --log-level debug\n", prog);
 }
 
 static void sig_handler(int signo) {
@@ -176,10 +186,10 @@ static void on_connection_event(int fd, uint32_t events, void *ctx) {
 
 static void on_client_accept(int fd, uint32_t events, void *ctx) {
     if (!(events & EV_READ)) return;
-    
     listener_ctx_t *lctx = (listener_ctx_t *)ctx;
     service_config *svc = lctx->svc;
     ratelimit_t *rl = lctx->rl;
+    stats_t *stats = lctx->stats;
 
     while (1) {
         struct sockaddr_in client_addr;
@@ -236,7 +246,7 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
         b->active_connections++;
 
         int is_connecting = (errno == EINPROGRESS) ? 1 : 0;
-        connection_pair_t *pair = connection_create(g_loop, client_fd, backend_fd, is_connecting, b);
+        connection_pair_t *pair = connection_create(g_loop, client_fd, backend_fd, is_connecting, b, stats);
         if (!pair) {
             log_error("Failed to allocate connection pair");
             b->active_connections--;
@@ -255,10 +265,16 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
 
 int main(int argc, char *argv[]) {
     const char *config_path = NULL;
+    const char *log_level_str = NULL;  /* Phase 6 */
+    const char *log_file      = NULL;  /* Phase 7: daemon mode log file */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             config_path = argv[++i];
+        } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
+            log_level_str = argv[++i];   /* Phase 6 */
+        } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
+            log_file = argv[++i];        /* Phase 7 */
         } else {
             print_usage(argv[0]);
             return EXIT_FAILURE;
@@ -269,6 +285,10 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
+
+    /* Phase 6: initialise structured logger before any log_* calls */
+    log_level_t level = log_level_str ? log_level_from_string(log_level_str) : LOG_INFO;
+    log_init(level, log_file);
 
     g_cfg = config_load(config_path);
     if (!g_cfg) {
@@ -281,18 +301,41 @@ int main(int argc, char *argv[]) {
     g_loop = event_loop_create(1024);
     if (!g_loop) {
         config_free(g_cfg);
+        log_close();
+        return EXIT_FAILURE;
+    }
+
+    /* Phase 6: create stats instance (admin endpoint created here if admin_port > 0) */
+    g_stats = stats_create(g_cfg, g_loop, time(NULL));
+    if (!g_stats) {
+        log_error("Failed to create stats instance — exiting");
+        event_loop_destroy(g_loop);
+        config_free(g_cfg);
+        log_close();
         return EXIT_FAILURE;
     }
 
     g_listen_fds = malloc(sizeof(int) * g_cfg->service_count);
     g_listener_ctxs = malloc(sizeof(listener_ctx_t) * g_cfg->service_count);
+    if (!g_listener_ctxs || !g_listen_fds) {
+        log_error("Out of memory allocating listener arrays");
+        stats_destroy(g_stats);
+        event_loop_destroy(g_loop);
+        config_free(g_cfg);
+        free(g_listener_ctxs);
+        free(g_listen_fds);
+        log_close();
+        return EXIT_FAILURE;
+    }
     
     for (int i = 0; i < g_cfg->service_count; i++) {
         service_config *svc = &g_cfg->services[i];
         
         g_listener_ctxs[i].svc = svc;
+        g_listener_ctxs[i].stats = g_stats;
         g_listener_ctxs[i].rl = (svc->max_conn_rate > 0) ? ratelimit_create(svc->max_conn_rate, 1024) : NULL;
 
+        g_listen_fds[i] = -1;
         g_listen_fds[i] = create_listener(svc->listen_port);
         if (g_listen_fds[i] < 0) {
             log_error("Failed to create listener for service %s on port %d", svc->name, svc->listen_port);
@@ -305,7 +348,7 @@ int main(int argc, char *argv[]) {
             g_listen_fds[i] = -1;
             continue;
         }
-        
+
         log_info("Service '%s' listening on %s:%d", svc->name, svc->listen_host, svc->listen_port);
     }
 
@@ -370,7 +413,10 @@ int main(int argc, char *argv[]) {
     log_info("Shutting down cleanly...");
 
     health_checker_destroy(hc);
-    
+    /* Phase 6: destroy stats before closing listener fds */
+    stats_destroy(g_stats);
+    g_stats = NULL;
+
     for (int i = 0; i < g_cfg->service_count; i++) {
         if (g_listen_fds[i] >= 0) {
             event_loop_del(g_loop, g_listen_fds[i]);
@@ -378,12 +424,13 @@ int main(int argc, char *argv[]) {
         }
         if (g_listener_ctxs[i].rl) ratelimit_destroy(g_listener_ctxs[i].rl);
     }
+
     free(g_listen_fds);
     free(g_listener_ctxs);
     
     event_loop_destroy(g_loop);
     config_free(g_cfg);
-    
     log_info("Goodbye!");
+    log_close();  /* Phase 6: flush and close log file if open */
     return EXIT_SUCCESS;
 }
