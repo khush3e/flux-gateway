@@ -35,17 +35,17 @@ static void apply_key(service_config *svc, const char *key, const char *val) {
         parse_addr(val, svc->listen_host, &svc->listen_port);
     } else if (strcmp(key, "backend") == 0) {
         /* Append to backends[] array — supports 1 now, N in Phase 4 */
-        svc->backends = realloc(svc->backends, (svc->backend_count + 1) * sizeof(backend));
+        svc->backends = realloc(svc->backends, (svc->backend_count + 1) * sizeof(backend*));
         if (!svc->backends) return;
-        backend *b = &svc->backends[svc->backend_count++];
-        memset(b, 0, sizeof(*b));
+        backend *b = calloc(1, sizeof(*b));
+        svc->backends[svc->backend_count++] = b;
         b->healthy  = true;
         b->weight   = 1;
         b->probe_fd = -1;
         parse_addr(val, b->host, &b->port);
     } else if (strcmp(key, "weight") == 0) {
         if (svc->backend_count > 0) {
-            svc->backends[svc->backend_count - 1].weight = atoi(val);
+            svc->backends[svc->backend_count - 1]->weight = atoi(val);
         }
     } else if (strcmp(key, "strategy") == 0) {
         /* Stored but ignored by lb.c until Phase 4 */
@@ -60,6 +60,8 @@ static void apply_key(service_config *svc, const char *key, const char *val) {
         svc->unhealthy_threshold = atoi(val);
     } else if (strcmp(key, "healthy_threshold") == 0) {
         svc->healthy_threshold = atoi(val);
+    } else if (strcmp(key, "max_conn_rate") == 0) {
+        svc->max_conn_rate = atoi(val);
     } else {
         /* Unknown key — silently skip. Never error on unknown fields. */
     }
@@ -68,6 +70,12 @@ static void apply_key(service_config *svc, const char *key, const char *val) {
 static void apply_global_key(gateway_config *cfg, const char *key, const char *val) {
     if (strcmp(key, "admin_port") == 0) {
         cfg->admin_port = atoi(val);
+    } else if (strcmp(key, "max_connections") == 0) {
+        cfg->max_connections = atoi(val);
+    } else if (strcmp(key, "drain_timeout") == 0) {
+        cfg->drain_timeout = atoi(val);
+    } else if (strcmp(key, "idle_timeout") == 0) {
+        cfg->idle_timeout = atoi(val);
     }
     /* Silently skip unknown global keys */
 }
@@ -184,6 +192,16 @@ void config_free(gateway_config *cfg) {
     if (!cfg) return;
     for (int i = 0; i < cfg->service_count; i++) {
         if (cfg->services[i].backends) {
+            for (int j = 0; j < cfg->services[i].backend_count; j++) {
+                backend *b = cfg->services[i].backends[j];
+                if (b) {
+                    if (b->ref_count > 0) {
+                        b->zombie = true;
+                    } else {
+                        free(b);
+                    }
+                }
+            }
             free(cfg->services[i].backends);
         }
     }

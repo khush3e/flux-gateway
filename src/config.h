@@ -29,6 +29,10 @@ typedef struct {
     uint64_t bytes_in;
     uint64_t bytes_out;
     uint64_t total_connections;
+
+    /* Phase 7 (Hot-reload) */
+    int      ref_count;    // active connection_pair_t pointers to this backend
+    bool     zombie;       // true = removed from config, free when ref_count hits 0
 } backend;
 
 /* ── Per-service config ─────────────────────────────────────────────────────
@@ -48,7 +52,7 @@ typedef struct {
     int         listen_port;
 
     /* Backend pool (Phase 2 populates [0], Phase 4 adds more) */
-    backend    *backends;
+    backend   **backends;         // Array of pointers to support zombie backends (Phase 7)
     int         backend_count;
     int         lb_index;         // current round-robin cursor (Phase 4)
     lb_strategy strategy;         // default LB_ROUND_ROBIN
@@ -59,6 +63,9 @@ typedef struct {
     int             unhealthy_threshold; // default 3
     int             healthy_threshold;   // default 2
     struct timespec last_health_tick; // monotonic time of last probe batch
+
+    /* Phase 7 (Rate Limiting) */
+    int             max_conn_rate;    // new connections per second per IP (0 = unlimited)
 } service_config;
 
 /* ── Top-level config ───────────────────────────────────────────────────── */
@@ -66,6 +73,11 @@ typedef struct {
     service_config *services;
     int             service_count;
     int             admin_port;   // Phase 6 stats endpoint, 0 = disabled
+
+    /* Phase 7 (Hardening) */
+    int             max_connections;  // 0 = unlimited. Global cap.
+    int             drain_timeout;    // seconds, default 30
+    int             idle_timeout;     // seconds, 0 = disabled. Close idle connections.
 } gateway_config;
 
 /* ── Functions ──────────────────────────────────────────────────────────── */

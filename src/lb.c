@@ -11,10 +11,10 @@ backend *lb_select_backend(service_config *svc) {
     if (svc->strategy == LB_LEAST_CONN) {
         int min_conns = -1;
         for (int i = 0; i < svc->backend_count; i++) {
-            if (!svc->backends[i].healthy) continue;
+            if (!svc->backends[i]->healthy) continue;
             
-            if (min_conns == -1 || svc->backends[i].active_connections < min_conns) {
-                min_conns = svc->backends[i].active_connections;
+            if (min_conns == -1 || svc->backends[i]->active_connections < min_conns) {
+                min_conns = svc->backends[i]->active_connections;
                 selected_idx = i;
             }
         }
@@ -22,8 +22,8 @@ backend *lb_select_backend(service_config *svc) {
         /* Basic Weighted Round Robin */
         int total_weight = 0;
         for (int i = 0; i < svc->backend_count; i++) {
-            if (svc->backends[i].healthy) {
-                total_weight += svc->backends[i].weight;
+            if (svc->backends[i]->healthy) {
+                total_weight += svc->backends[i]->weight;
             }
         }
         
@@ -33,8 +33,8 @@ backend *lb_select_backend(service_config *svc) {
             
             int running_sum = 0;
             for (int i = 0; i < svc->backend_count; i++) {
-                if (svc->backends[i].healthy) {
-                    running_sum += svc->backends[i].weight;
+                if (svc->backends[i]->healthy) {
+                    running_sum += svc->backends[i]->weight;
                     if (ticket < running_sum) {
                         selected_idx = i;
                         break;
@@ -46,7 +46,7 @@ backend *lb_select_backend(service_config *svc) {
         /* Default: Round Robin */
         for (int i = 0; i < svc->backend_count; i++) {
             int idx = (svc->lb_index + i) % svc->backend_count;
-            if (svc->backends[idx].healthy) {
+            if (svc->backends[idx]->healthy) {
                 selected_idx = idx;
                 svc->lb_index = (idx + 1) % svc->backend_count;
                 break;
@@ -55,7 +55,7 @@ backend *lb_select_backend(service_config *svc) {
     }
 
     if (selected_idx != -1) {
-        return &svc->backends[selected_idx];
+        return svc->backends[selected_idx];
     }
     
     return NULL; /* all backends down */

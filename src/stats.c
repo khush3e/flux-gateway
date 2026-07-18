@@ -143,7 +143,7 @@ static char *build_stats_dump(stats_t *s) {
                svc->name, svc->listen_host, svc->listen_port, strat);
 
         for (int j = 0; j < svc->backend_count; j++) {
-            backend *b = &svc->backends[j];
+            backend *b = svc->backends[j];
             char bin[32], bout[32];
             format_bytes(b->bytes_in,  bin,  sizeof(bin));
             format_bytes(b->bytes_out, bout, sizeof(bout));

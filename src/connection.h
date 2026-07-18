@@ -44,6 +44,15 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
  */
 void connection_on_event(connection_pair_t *pair, int fd, uint32_t events);
 
+/* ── Phase 7: Idle Timeout ───────────────────────────────────────────────── */
+
+/* Returns the monotonic timestamp of the last byte activity on the pair */
+time_t connection_last_activity(const connection_pair_t *pair);
+
+/* Called from the main loop tick — checks all active connections and closes
+ * any that have been idle for > timeout_secs. Pass 0 to disable. */
+void connection_check_all_timeouts(int timeout_secs);
+
 /**
  * Close both descriptors, unregister them from the event loop, and free memory.
  */
