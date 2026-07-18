@@ -4,6 +4,7 @@
 
 #include "connection.h"
 #include "net.h"
+#include "buffer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,12 +19,10 @@ struct connection_pair {
     int           backend_fd;
 
     /* Client -> Backend buffer */
-    char          c2b_buf[RELAY_BUF_SIZE];
-    size_t        c2b_len;
+    buffer_t     *c2b_buf;
 
     /* Backend -> Client buffer */
-    char          b2c_buf[RELAY_BUF_SIZE];
-    size_t        b2c_len;
+    buffer_t     *b2c_buf;
 
     /* State flags */
     int           backend_connecting; /* 1 if connect() returned EINPROGRESS */
@@ -40,10 +39,10 @@ static void update_event_masks(connection_pair_t *pair) {
      * - EV_WRITE if we have bytes waiting in b2c_buf to be written to client
      */
     uint32_t client_events = 0;
-    if (!pair->client_eof && pair->c2b_len < RELAY_BUF_SIZE) {
+    if (!pair->client_eof && buffer_available_space(pair->c2b_buf) > 0) {
         client_events |= EV_READ;
     }
-    if (pair->b2c_len > 0) {
+    if (buffer_available_data(pair->b2c_buf) > 0) {
         client_events |= EV_WRITE;
     }
     event_loop_mod(pair->loop, pair->client_fd, client_events, pair);
@@ -53,10 +52,10 @@ static void update_event_masks(connection_pair_t *pair) {
      * - EV_WRITE if we are still connecting OR if c2b_buf has bytes to write
      */
     uint32_t backend_events = 0;
-    if (!pair->backend_eof && pair->b2c_len < RELAY_BUF_SIZE) {
+    if (!pair->backend_eof && buffer_available_space(pair->b2c_buf) > 0) {
         backend_events |= EV_READ;
     }
-    if (pair->backend_connecting || pair->c2b_len > 0) {
+    if (pair->backend_connecting || buffer_available_data(pair->c2b_buf) > 0) {
         backend_events |= EV_WRITE;
     }
     event_loop_mod(pair->loop, pair->backend_fd, backend_events, pair);
@@ -74,8 +73,19 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
     pair->backend_fd = backend_fd;
     pair->backend_connecting = backend_is_connecting;
 
+    pair->c2b_buf = buffer_create(4096, 65536);
+    pair->b2c_buf = buffer_create(4096, 65536);
+    if (!pair->c2b_buf || !pair->b2c_buf) {
+        if (pair->c2b_buf) buffer_free(pair->c2b_buf);
+        if (pair->b2c_buf) buffer_free(pair->b2c_buf);
+        free(pair);
+        return NULL;
+    }
+
     /* Add both fds to the event loop initially */
     if (event_loop_add(loop, client_fd, EV_READ, pair) < 0) {
+        buffer_free(pair->c2b_buf);
+        buffer_free(pair->b2c_buf);
         free(pair);
         return NULL;
     }
@@ -83,6 +93,8 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
     uint32_t backend_initial_events = EV_READ | (backend_is_connecting ? EV_WRITE : 0);
     if (event_loop_add(loop, backend_fd, backend_initial_events, pair) < 0) {
         event_loop_del(loop, client_fd);
+        buffer_free(pair->c2b_buf);
+        buffer_free(pair->b2c_buf);
         free(pair);
         return NULL;
     }
@@ -106,73 +118,84 @@ void connection_close(connection_pair_t *pair) {
         pair->backend_fd = -1;
     }
 
+    if (pair->c2b_buf) buffer_free(pair->c2b_buf);
+    if (pair->b2c_buf) buffer_free(pair->b2c_buf);
+
     free(pair);
 }
 
 /* Check if the connection pair is fully finished and should be cleaned up */
 static void check_lifecycle_and_cleanup(connection_pair_t *pair) {
-    /* If both sides have closed/EOF and all buffers are fully drained -> close */
-    if (pair->client_eof && pair->backend_eof && pair->c2b_len == 0 && pair->b2c_len == 0) {
+    if (!pair) return;
+
+    /* If both sides have signalled EOF and all in-flight data is flushed -> tear down */
+    if (pair->client_eof && pair->backend_eof &&
+        buffer_available_data(pair->c2b_buf) == 0 &&
+        buffer_available_data(pair->b2c_buf) == 0) {
         connection_close(pair);
         return;
     }
-    /* If client disconnected and we have nothing left to send to backend, shutdown write side */
-    if (pair->client_eof && pair->c2b_len == 0 && pair->backend_fd >= 0) {
+
+    /* Client finished sending — forward the FIN to the backend once its buffer
+     * is fully drained, so the backend knows the request stream is complete. */
+    if (pair->client_eof && buffer_available_data(pair->c2b_buf) == 0 && pair->backend_fd >= 0) {
         shutdown(pair->backend_fd, SHUT_WR);
     }
-    /* If backend disconnected and we have nothing left to send to client, shutdown write side */
-    if (pair->backend_eof && pair->b2c_len == 0 && pair->client_fd >= 0) {
+
+    /* Backend finished sending — close the write side to the client once all
+     * buffered response data has been delivered. */
+    if (pair->backend_eof && buffer_available_data(pair->b2c_buf) == 0 && pair->client_fd >= 0) {
         shutdown(pair->client_fd, SHUT_WR);
-    }
-    /* If either side is closed and buffer to the peer is empty and peer already EOF -> close */
-    if ((pair->client_eof && pair->c2b_len == 0 && pair->backend_eof) ||
-        (pair->backend_eof && pair->b2c_len == 0 && pair->client_eof)) {
-        connection_close(pair);
-        return;
     }
 
     update_event_masks(pair);
 }
 
-static void flush_buffer_to_fd(int fd, char *buf, size_t *len) {
-    if (*len == 0 || fd < 0) return;
+static int flush_buffer_to_fd(int fd, buffer_t *buf) {
+    if (fd < 0 || buffer_available_data(buf) == 0) return 0;
 
-    ssize_t n = safe_write(fd, buf, *len);
+    char tmp[8192];
+    size_t to_write = buffer_peek(buf, tmp, sizeof(tmp));
+    if (to_write == 0) return 0;
+
+    ssize_t n = safe_write(fd, tmp, to_write);
     if (n < 0) {
-        /* Fatal write error (e.g. ECONNRESET, EPIPE) */
-        *len = 0;
-        return;
+        return -1;
     }
     if (n > 0) {
-        if ((size_t)n < *len) {
-            memmove(buf, buf + n, *len - (size_t)n);
-            *len -= (size_t)n;
-        } else {
-            *len = 0;
-        }
+        buffer_consume(buf, (size_t)n);
     }
+    return 1;
 }
 
 static void handle_client_events(connection_pair_t *pair, uint32_t events) {
-    if (events & (EV_ERR | EV_HUP)) {
+    if (events & EV_ERR) {
         connection_close(pair);
         return;
     }
+    /* EV_HUP: remote closed write side; fall through to read which will return 0=EOF.
+     * Do NOT close immediately — b2c_buf may still have data to drain to the client. */
 
     /* Read from client into c2b_buf */
-    if ((events & EV_READ) && !pair->client_eof && pair->c2b_len < RELAY_BUF_SIZE) {
+    if ((events & (EV_READ | EV_HUP)) && !pair->client_eof && buffer_available_space(pair->c2b_buf) > 0) {
         int is_eof = 0;
-        ssize_t n = safe_read(pair->client_fd, pair->c2b_buf + pair->c2b_len,
-                              RELAY_BUF_SIZE - pair->c2b_len, &is_eof);
+        char tmp[8192];
+        size_t space = buffer_available_space(pair->c2b_buf);
+        size_t read_len = sizeof(tmp) < space ? sizeof(tmp) : space;
+        
+        ssize_t n = safe_read(pair->client_fd, tmp, read_len, &is_eof);
         if (n < 0 && !is_eof) {
             connection_close(pair);
             return;
         }
         if (n > 0) {
-            pair->c2b_len += (size_t)n;
+            buffer_write(pair->c2b_buf, tmp, (size_t)n);
             /* Try to flush immediately to backend */
             if (!pair->backend_connecting) {
-                flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf, &pair->c2b_len);
+                if (flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf) < 0) {
+                    connection_close(pair);
+                    return;
+                }
             }
         }
         if (is_eof) {
@@ -181,19 +204,10 @@ static void handle_client_events(connection_pair_t *pair, uint32_t events) {
     }
 
     /* Write pending bytes from b2c_buf to client */
-    if ((events & EV_WRITE) && pair->b2c_len > 0) {
-        ssize_t n = safe_write(pair->client_fd, pair->b2c_buf, pair->b2c_len);
-        if (n < 0) {
+    if ((events & EV_WRITE) && buffer_available_data(pair->b2c_buf) > 0) {
+        if (flush_buffer_to_fd(pair->client_fd, pair->b2c_buf) < 0) {
             connection_close(pair);
             return;
-        }
-        if (n > 0) {
-            if ((size_t)n < pair->b2c_len) {
-                memmove(pair->b2c_buf, pair->b2c_buf + n, pair->b2c_len - (size_t)n);
-                pair->b2c_len -= (size_t)n;
-            } else {
-                pair->b2c_len = 0;
-            }
         }
     }
 
@@ -201,9 +215,15 @@ static void handle_client_events(connection_pair_t *pair, uint32_t events) {
 }
 
 static void handle_backend_events(connection_pair_t *pair, uint32_t events) {
-    if (events & (EV_ERR | EV_HUP)) {
+    if (events & EV_ERR) {
         connection_close(pair);
         return;
+    }
+    /* EV_HUP: backend closed its write side (sent FIN). There may still be bytes
+     * in the kernel recv buffer to read — fall through to the read path below
+     * which will drain them, then return 0=EOF and set backend_eof. */
+    if (events & EV_HUP) {
+        events |= EV_READ; /* ensure we attempt a read to drain remaining data */
     }
 
     /* If non-blocking connect() just completed, check SO_ERROR */
@@ -219,18 +239,24 @@ static void handle_backend_events(connection_pair_t *pair, uint32_t events) {
     }
 
     /* Read from backend into b2c_buf */
-    if ((events & EV_READ) && !pair->backend_eof && pair->b2c_len < RELAY_BUF_SIZE) {
+    if ((events & EV_READ) && !pair->backend_eof && buffer_available_space(pair->b2c_buf) > 0) {
         int is_eof = 0;
-        ssize_t n = safe_read(pair->backend_fd, pair->b2c_buf + pair->b2c_len,
-                              RELAY_BUF_SIZE - pair->b2c_len, &is_eof);
+        char tmp[8192];
+        size_t space = buffer_available_space(pair->b2c_buf);
+        size_t read_len = sizeof(tmp) < space ? sizeof(tmp) : space;
+        
+        ssize_t n = safe_read(pair->backend_fd, tmp, read_len, &is_eof);
         if (n < 0 && !is_eof) {
             connection_close(pair);
             return;
         }
         if (n > 0) {
-            pair->b2c_len += (size_t)n;
+            buffer_write(pair->b2c_buf, tmp, (size_t)n);
             /* Try to flush immediately to client */
-            flush_buffer_to_fd(pair->client_fd, pair->b2c_buf, &pair->b2c_len);
+            if (flush_buffer_to_fd(pair->client_fd, pair->b2c_buf) < 0) {
+                connection_close(pair);
+                return;
+            }
         }
         if (is_eof) {
             pair->backend_eof = 1;
@@ -238,19 +264,10 @@ static void handle_backend_events(connection_pair_t *pair, uint32_t events) {
     }
 
     /* Write pending bytes from c2b_buf to backend */
-    if ((events & EV_WRITE) && !pair->backend_connecting && pair->c2b_len > 0) {
-        ssize_t n = safe_write(pair->backend_fd, pair->c2b_buf, pair->c2b_len);
-        if (n < 0) {
+    if ((events & EV_WRITE) && !pair->backend_connecting && buffer_available_data(pair->c2b_buf) > 0) {
+        if (flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf) < 0) {
             connection_close(pair);
             return;
-        }
-        if (n > 0) {
-            if ((size_t)n < pair->c2b_len) {
-                memmove(pair->c2b_buf, pair->c2b_buf + n, pair->c2b_len - (size_t)n);
-                pair->c2b_len -= (size_t)n;
-            } else {
-                pair->c2b_len = 0;
-            }
         }
     }
 

@@ -22,3 +22,8 @@ bin/
 
 # Logs
 *.log
+
+# Test artifacts
+tests/output/
+tests/test_payload.bin
+tests/stress_client
