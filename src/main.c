@@ -26,6 +26,8 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/wait.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "worker.h"
 
 static volatile int g_running = 1;
@@ -54,8 +56,8 @@ static listener_ctx_t *g_listener_ctxs = NULL;
 static int *g_listen_fds = NULL;
 
 static void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s --config <path> [--log-level debug|info|warn|error] [--log-file <path>]\n", prog);
-    fprintf(stderr, "Example: %s --config gateway.conf --log-level debug\n", prog);
+    fprintf(stderr, "Usage: %s --config <path> [--daemon] [--log-level debug|info|warn|error] [--log-file <path>]\n", prog);
+    fprintf(stderr, "Example: %s --config gateway.conf --daemon --log-level debug\n", prog);
 }
 
 static void sig_handler(int signo) {
@@ -79,6 +81,46 @@ static void setup_signals() {
     sigaction(SIGINT,  &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP,  &sa, NULL);
+}
+
+static void daemonize(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(EXIT_FAILURE);
+    }
+    if (pid > 0) exit(EXIT_SUCCESS); /* Parent exits */
+
+    if (setsid() < 0) {
+        perror("setsid");
+        exit(EXIT_FAILURE);
+    }
+
+    pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(EXIT_FAILURE);
+    }
+    if (pid > 0) exit(EXIT_SUCCESS); /* First child exits */
+
+    umask(0);
+    if (chdir("/") < 0) {
+        perror("chdir");
+        exit(EXIT_FAILURE);
+    }
+
+    /* Close standard fds */
+    close(STDIN_FILENO);
+    close(STDOUT_FILENO);
+    close(STDERR_FILENO);
+
+    int fd = open("/dev/null", O_RDWR);
+    if (fd != -1) {
+        if (fd != STDIN_FILENO) dup2(fd, STDIN_FILENO);
+        if (fd != STDOUT_FILENO) dup2(fd, STDOUT_FILENO);
+        if (fd != STDERR_FILENO) dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO) close(fd);
+    }
 }
 
 static int get_total_active_connections(gateway_config *cfg) {
@@ -268,9 +310,9 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
 
 
 
-void worker_run(int id, gateway_config *cfg, int *listen_fds) {
+void worker_run(int id, gateway_config *cfg) {
     g_cfg = cfg;
-    g_listen_fds = listen_fds;
+    g_listen_fds = malloc(sizeof(int) * g_cfg->service_count);
     
     setup_signals();
 
@@ -300,7 +342,11 @@ void worker_run(int id, gateway_config *cfg, int *listen_fds) {
         g_listener_ctxs[i].stats = g_stats;
         g_listener_ctxs[i].rl = (svc->max_conn_rate > 0) ? ratelimit_create(svc->max_conn_rate, 1024) : NULL;
 
-        if (g_listen_fds[i] < 0) continue;
+        g_listen_fds[i] = create_listener(svc->listen_port);
+        if (g_listen_fds[i] < 0) {
+            log_error("Worker %d failed to bind port %d", id, svc->listen_port);
+            continue;
+        }
 
         if (event_loop_add_fd(g_loop, g_listen_fds[i], EV_READ, on_client_accept, &g_listener_ctxs[i]) < 0) {
             log_error("Failed to register listening socket for %s", svc->name);
@@ -378,11 +424,12 @@ void worker_run(int id, gateway_config *cfg, int *listen_fds) {
     for (int i = 0; i < g_cfg->service_count; i++) {
         if (g_listen_fds[i] >= 0) {
             event_loop_del(g_loop, g_listen_fds[i]);
-            /* Do not close g_listen_fds in worker, they are owned by coordinator */
+            close(g_listen_fds[i]);
         }
         if (g_listener_ctxs[i].rl) ratelimit_destroy(g_listener_ctxs[i].rl);
     }
 
+    free(g_listen_fds);
     free(g_listener_ctxs);
     event_loop_destroy(g_loop);
     exit(0);
@@ -391,6 +438,7 @@ void worker_run(int id, gateway_config *cfg, int *listen_fds) {
 int main(int argc, char *argv[]) {
     const char *log_level_str = NULL;
     const char *log_file      = NULL;
+    int daemonize_flag        = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -399,6 +447,8 @@ int main(int argc, char *argv[]) {
             log_level_str = argv[++i];
         } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
             log_file = argv[++i];
+        } else if (strcmp(argv[i], "--daemon") == 0) {
+            daemonize_flag = 1;
         } else {
             print_usage(argv[0]);
             return EXIT_FAILURE;
@@ -419,15 +469,8 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    /* Pre-bind listen fds in coordinator */
-    g_listen_fds = malloc(sizeof(int) * g_cfg->service_count);
-    for (int i = 0; i < g_cfg->service_count; i++) {
-        g_listen_fds[i] = create_listener(g_cfg->services[i].listen_port);
-        if (g_listen_fds[i] < 0) {
-            log_error("Coordinator failed to bind port %d", g_cfg->services[i].listen_port);
-            return EXIT_FAILURE;
-        }
-        log_info("Service '%s' listening on %s:%d (SO_REUSEPORT)", g_cfg->services[i].name, g_cfg->services[i].listen_host, g_cfg->services[i].listen_port);
+    if (daemonize_flag) {
+        daemonize();
     }
 
     int workers_count = g_cfg->workers;
@@ -438,7 +481,7 @@ int main(int argc, char *argv[]) {
 
     worker_t **workers = calloc(workers_count, sizeof(worker_t*));
     for (int i = 0; i < workers_count; i++) {
-        workers[i] = worker_spawn(i, g_cfg, g_listen_fds);
+        workers[i] = worker_spawn(i, g_cfg);
     }
 
     setup_signals();
@@ -464,17 +507,13 @@ int main(int argc, char *argv[]) {
                 if (workers[i] && workers[i]->pid == dead) {
                     log_warn("Worker %d (pid %d) crashed — restarting", i, dead);
                     free(workers[i]);
-                    workers[i] = worker_spawn(i, g_cfg, g_listen_fds);
+                    workers[i] = worker_spawn(i, g_cfg);
                 }
             }
         }
         usleep(100000);
     }
 
-    for (int i = 0; i < g_cfg->service_count; i++) {
-        if (g_listen_fds[i] >= 0) close(g_listen_fds[i]);
-    }
-    free(g_listen_fds);
     free(workers);
     config_free(g_cfg);
 

@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <sys/types.h>
 
-worker_t *worker_spawn(int worker_id, gateway_config *cfg, int *listen_fds) {
+worker_t *worker_spawn(int worker_id, gateway_config *cfg) {
     worker_t *w = malloc(sizeof(worker_t));
     if (!w) return NULL;
 
@@ -25,7 +25,7 @@ worker_t *worker_spawn(int worker_id, gateway_config *cfg, int *listen_fds) {
         /* Child process */
         close(w->status_pipe[0]); /* close read end */
         /* Change process title if possible, though POSIX doesn't have a standard way. */
-        worker_run(worker_id, cfg, listen_fds);
+        worker_run(worker_id, cfg);
         /* worker_run should never return normally, but just in case */
         exit(0);
     }

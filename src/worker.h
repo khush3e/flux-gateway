@@ -14,11 +14,11 @@ typedef struct {
  * The child process will never return from this function; it enters worker_run().
  * The parent returns a worker_t representing the child.
  */
-worker_t *worker_spawn(int worker_id, gateway_config *cfg, int *listen_fds);
+worker_t *worker_spawn(int worker_id, gateway_config *cfg);
 
 /**
  * The main event loop for a worker process.
  */
-void worker_run(int id, gateway_config *cfg, int *listen_fds);
+void worker_run(int id, gateway_config *cfg);
 
 #endif /* WORKER_H */
