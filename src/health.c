@@ -133,7 +133,7 @@ void health_check_maybe_tick(health_checker_t *hc) {
         svc->last_health_tick = now;
 
         for (int bi = 0; bi < svc->backend_count; bi++) {
-            backend *b = &svc->backends[bi];
+            backend *b = svc->backends[bi];
 
             /* Skip if a probe is already in-flight for this backend */
             if (b->probe_fd != -1) continue;
@@ -178,7 +178,7 @@ void health_checker_destroy(health_checker_t *hc) {
     for (int si = 0; si < cfg->service_count; si++) {
         service_config *svc = &cfg->services[si];
         for (int bi = 0; bi < svc->backend_count; bi++) {
-            backend *b = &svc->backends[bi];
+            backend *b = svc->backends[bi];
             if (b->probe_fd != -1) {
                 event_loop_del(hc->loop, b->probe_fd);
                 close(b->probe_fd);

@@ -12,6 +12,8 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <time.h>
+#include "log.h"
 
 struct connection_pair {
     event_loop_t *loop;
@@ -29,7 +31,14 @@ struct connection_pair {
     int           backend_connecting; /* 1 if connect() returned EINPROGRESS */
     int           client_eof;         /* 1 if client sent FIN */
     int           backend_eof;        /* 1 if backend sent FIN */
+
+    /* Phase 7: Idle timeout & linked list */
+    time_t        last_activity;
+    struct connection_pair *next;
+    struct connection_pair *prev;
 };
+
+static connection_pair_t *g_conn_list_head = NULL;
 
 /* Helper to update the monitored event loop mask depending on buffer state */
 static void update_event_masks(connection_pair_t *pair) {
@@ -74,6 +83,17 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
     pair->backend_fd = backend_fd;
     pair->backend_connecting = backend_is_connecting;
     pair->b = b;
+    if (pair->b) {
+        pair->b->ref_count++;
+    }
+
+    pair->last_activity = time(NULL);
+    pair->next = g_conn_list_head;
+    pair->prev = NULL;
+    if (g_conn_list_head) {
+        g_conn_list_head->prev = pair;
+    }
+    g_conn_list_head = pair;
 
     pair->c2b_buf = buffer_create(4096, 65536);
     pair->b2c_buf = buffer_create(4096, 65536);
@@ -86,6 +106,10 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
 
     /* Add both fds to the event loop initially */
     if (event_loop_add(loop, client_fd, EV_READ, pair) < 0) {
+        if (pair->prev) pair->prev->next = pair->next;
+        else g_conn_list_head = pair->next;
+        if (pair->next) pair->next->prev = pair->prev;
+        if (pair->b) pair->b->ref_count--;
         buffer_free(pair->c2b_buf);
         buffer_free(pair->b2c_buf);
         free(pair);
@@ -95,6 +119,10 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
     uint32_t backend_initial_events = EV_READ | (backend_is_connecting ? EV_WRITE : 0);
     if (event_loop_add(loop, backend_fd, backend_initial_events, pair) < 0) {
         event_loop_del(loop, client_fd);
+        if (pair->prev) pair->prev->next = pair->next;
+        else g_conn_list_head = pair->next;
+        if (pair->next) pair->next->prev = pair->prev;
+        if (pair->b) pair->b->ref_count--;
         buffer_free(pair->c2b_buf);
         buffer_free(pair->b2c_buf);
         free(pair);
@@ -108,8 +136,17 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
 void connection_close(connection_pair_t *pair) {
     if (!pair) return;
 
-    if (pair->b && pair->b->active_connections > 0) {
-        pair->b->active_connections--;
+    /* Remove from list */
+    if (pair->prev) pair->prev->next = pair->next;
+    else g_conn_list_head = pair->next;
+    if (pair->next) pair->next->prev = pair->prev;
+
+    if (pair->b) {
+        if (pair->b->active_connections > 0) pair->b->active_connections--;
+        pair->b->ref_count--;
+        if (pair->b->ref_count == 0 && pair->b->zombie) {
+            free(pair->b);
+        }
     }
 
     if (pair->client_fd >= 0) {
@@ -157,21 +194,22 @@ static void check_lifecycle_and_cleanup(connection_pair_t *pair) {
     update_event_masks(pair);
 }
 
-static int flush_buffer_to_fd(int fd, buffer_t *buf) {
+static int flush_buffer_to_fd(int fd, buffer_t *buf, connection_pair_t *pair) {
     if (fd < 0 || buffer_available_data(buf) == 0) return 0;
 
     char tmp[8192];
     size_t to_write = buffer_peek(buf, tmp, sizeof(tmp));
     if (to_write == 0) return 0;
 
-    ssize_t n = safe_write(fd, tmp, to_write);
-    if (n < 0) {
+    ssize_t written = write(fd, tmp, to_write);
+    if (written < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
         return -1;
     }
-    if (n > 0) {
-        buffer_consume(buf, (size_t)n);
-    }
-    return 1;
+    
+    buffer_consume(buf, (size_t)written);
+    if (pair) pair->last_activity = time(NULL);
+    return (int)written;
 }
 
 static void handle_client_events(connection_pair_t *pair, uint32_t events) {
@@ -179,8 +217,6 @@ static void handle_client_events(connection_pair_t *pair, uint32_t events) {
         connection_close(pair);
         return;
     }
-    /* EV_HUP: remote closed write side; fall through to read which will return 0=EOF.
-     * Do NOT close immediately — b2c_buf may still have data to drain to the client. */
 
     /* Read from client into c2b_buf */
     if ((events & (EV_READ | EV_HUP)) && !pair->client_eof && buffer_available_space(pair->c2b_buf) > 0) {
@@ -196,9 +232,10 @@ static void handle_client_events(connection_pair_t *pair, uint32_t events) {
         }
         if (n > 0) {
             buffer_write(pair->c2b_buf, tmp, (size_t)n);
+            pair->last_activity = time(NULL);
             /* Try to flush immediately to backend */
             if (!pair->backend_connecting) {
-                if (flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf) < 0) {
+                if (flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf, pair) < 0) {
                     connection_close(pair);
                     return;
                 }
@@ -211,13 +248,33 @@ static void handle_client_events(connection_pair_t *pair, uint32_t events) {
 
     /* Write pending bytes from b2c_buf to client */
     if ((events & EV_WRITE) && buffer_available_data(pair->b2c_buf) > 0) {
-        if (flush_buffer_to_fd(pair->client_fd, pair->b2c_buf) < 0) {
+        if (flush_buffer_to_fd(pair->client_fd, pair->b2c_buf, pair) < 0) {
             connection_close(pair);
             return;
         }
     }
 
     check_lifecycle_and_cleanup(pair);
+}
+
+time_t connection_last_activity(const connection_pair_t *pair) {
+    return pair ? pair->last_activity : 0;
+}
+
+void connection_check_all_timeouts(int timeout_secs) {
+    if (timeout_secs <= 0) return;
+    
+    time_t now = time(NULL);
+    connection_pair_t *curr = g_conn_list_head;
+    while (curr) {
+        connection_pair_t *next = curr->next;
+        if (now - curr->last_activity > (time_t)timeout_secs) {
+            log_debug("Closing idle connection (client_fd=%d, backend_fd=%d)", 
+                     curr->client_fd, curr->backend_fd);
+            connection_close(curr);
+        }
+        curr = next;
+    }
 }
 
 static void handle_backend_events(connection_pair_t *pair, uint32_t events) {
@@ -258,8 +315,9 @@ static void handle_backend_events(connection_pair_t *pair, uint32_t events) {
         }
         if (n > 0) {
             buffer_write(pair->b2c_buf, tmp, (size_t)n);
+            pair->last_activity = time(NULL);
             /* Try to flush immediately to client */
-            if (flush_buffer_to_fd(pair->client_fd, pair->b2c_buf) < 0) {
+            if (flush_buffer_to_fd(pair->client_fd, pair->b2c_buf, pair) < 0) {
                 connection_close(pair);
                 return;
             }
@@ -271,7 +329,7 @@ static void handle_backend_events(connection_pair_t *pair, uint32_t events) {
 
     /* Write pending bytes from c2b_buf to backend */
     if ((events & EV_WRITE) && !pair->backend_connecting && buffer_available_data(pair->c2b_buf) > 0) {
-        if (flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf) < 0) {
+        if (flush_buffer_to_fd(pair->backend_fd, pair->c2b_buf, pair) < 0) {
             connection_close(pair);
             return;
         }

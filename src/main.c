@@ -11,6 +11,7 @@
 #include "lb.h"
 #include "health.h"
 #include "log.h"
+#include "ratelimit.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,39 +21,166 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <signal.h>
+#include <time.h>
 
 static volatile int g_running = 1;
+static volatile int g_draining = 0;
+static volatile int g_reload = 0;
+static time_t g_drain_start = 0;
+
 static event_loop_t *g_loop = NULL;
+static gateway_config *g_cfg = NULL;
+
+typedef struct {
+    service_config *svc;
+    ratelimit_t    *rl;
+} listener_ctx_t;
+
+static listener_ctx_t *g_listener_ctxs = NULL;
+static int *g_listen_fds = NULL;
 
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s --config <path>\n", prog);
     fprintf(stderr, "Example: %s --config gateway.conf\n", prog);
 }
 
-/* Event handler for active connection pair */
+static void sig_handler(int signo) {
+    if (signo == SIGTERM) {
+        g_draining = 1;
+        if (g_drain_start == 0) {
+            g_drain_start = time(NULL);
+        }
+    } else if (signo == SIGHUP) {
+        g_reload = 1;
+    } else if (signo == SIGINT) {
+        g_running = 0;
+    }
+}
+
+static void setup_signals() {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT,  &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP,  &sa, NULL);
+}
+
+static int get_total_active_connections(gateway_config *cfg) {
+    int total = 0;
+    for (int i = 0; i < cfg->service_count; i++) {
+        for (int j = 0; j < cfg->services[i].backend_count; j++) {
+            if (cfg->services[i].backends[j]) {
+                total += cfg->services[i].backends[j]->active_connections;
+            }
+        }
+    }
+    return total;
+}
+
+static void handle_hot_reload(const char *path) {
+    log_info("Reloading configuration from %s...", path);
+    gateway_config *new_cfg = config_load(path);
+    if (!new_cfg) {
+        log_error("SIGHUP reload failed — keeping old config");
+        return;
+    }
+
+    g_cfg->max_connections = new_cfg->max_connections;
+    g_cfg->drain_timeout = new_cfg->drain_timeout;
+    g_cfg->idle_timeout = new_cfg->idle_timeout;
+
+    /* Diff services */
+    for (int i = 0; i < g_cfg->service_count; i++) {
+        service_config *old_svc = &g_cfg->services[i];
+        service_config *new_svc = NULL;
+        for (int j = 0; j < new_cfg->service_count; j++) {
+            if (strcmp(old_svc->name, new_cfg->services[j].name) == 0 &&
+                old_svc->listen_port == new_cfg->services[j].listen_port) {
+                new_svc = &new_cfg->services[j];
+                break;
+            }
+        }
+
+        if (new_svc) {
+            old_svc->max_conn_rate = new_svc->max_conn_rate;
+            
+            if (old_svc->max_conn_rate > 0 && !g_listener_ctxs[i].rl) {
+                g_listener_ctxs[i].rl = ratelimit_create(old_svc->max_conn_rate, 1024);
+            } else if (old_svc->max_conn_rate == 0 && g_listener_ctxs[i].rl) {
+                ratelimit_destroy(g_listener_ctxs[i].rl);
+                g_listener_ctxs[i].rl = NULL;
+            }
+
+            for (int k = 0; k < old_svc->backend_count; k++) {
+                old_svc->backends[k]->zombie = true;
+            }
+            
+            for (int k = 0; k < new_svc->backend_count; k++) {
+                backend *nb = new_svc->backends[k];
+                bool found = false;
+                for (int m = 0; m < old_svc->backend_count; m++) {
+                    backend *ob = old_svc->backends[m];
+                    if (strcmp(ob->host, nb->host) == 0 && ob->port == nb->port) {
+                        ob->zombie = false;
+                        ob->weight = nb->weight;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    old_svc->backends = realloc(old_svc->backends, (old_svc->backend_count + 1) * sizeof(backend*));
+                    backend *nb_copy = calloc(1, sizeof(backend));
+                    memcpy(nb_copy, nb, sizeof(backend));
+                    nb_copy->zombie = false;
+                    nb_copy->active_connections = 0;
+                    nb_copy->ref_count = 0;
+                    nb_copy->probe_fd = -1;
+                    old_svc->backends[old_svc->backend_count++] = nb_copy;
+                }
+            }
+            
+            int write_idx = 0;
+            for (int k = 0; k < old_svc->backend_count; k++) {
+                backend *ob = old_svc->backends[k];
+                if (ob->zombie && ob->ref_count == 0) {
+                    free(ob);
+                } else {
+                    old_svc->backends[write_idx++] = ob;
+                }
+            }
+            old_svc->backend_count = write_idx;
+        } else {
+            /* Removed service */
+            if (g_listen_fds[i] >= 0) {
+                event_loop_del(g_loop, g_listen_fds[i]);
+                close(g_listen_fds[i]);
+                g_listen_fds[i] = -1;
+            }
+            for (int k = 0; k < old_svc->backend_count; k++) {
+                old_svc->backends[k]->zombie = true;
+            }
+        }
+    }
+    
+    config_free(new_cfg);
+    log_info("Reload complete.");
+}
+
 static void on_connection_event(int fd, uint32_t events, void *ctx) {
     connection_pair_t *pair = (connection_pair_t *)ctx;
     connection_on_event(pair, fd, events);
 }
 
-/* Intercept connection_create's add to loop to set handler.
- * For Phase 2, connection.c still uses event_loop_add which we aliased to event_loop_add_fd
- * with a NULL handler. Let's fix that. Actually connection.c calls event_loop_add(loop, fd, EV_READ, pair);
- * Since we replaced event_loop_add with a wrapper that sets NULL handler, we should just let connection.c
- * use event_loop_add_fd, or we can handle it here by modifying connection.c in future, but wait!
- * The instructions say: "Phase 4 replaces body only ... Phase 6 adds admin port ... zero core changes"
- * If connection_on_event is the handler, how does connection.c register it?
- * connection.c isn't supposed to be changed according to the prompt (zero core changes implied to the loop).
- * If I don't modify connection.c, it uses event_loop_add. The wrapper in event_loop.c will set handler to NULL!
- * So if handler is NULL, main.c could default to connection_on_event!
- * Let's see what the dispatch loop looks like. */
-
 static void on_client_accept(int fd, uint32_t events, void *ctx) {
     if (!(events & EV_READ)) return;
     
-    service_config *svc = (service_config *)ctx;
+    listener_ctx_t *lctx = (listener_ctx_t *)ctx;
+    service_config *svc = lctx->svc;
+    ratelimit_t *rl = lctx->rl;
 
-    /* Accept incoming client connection */
     while (1) {
         struct sockaddr_in client_addr;
         socklen_t addr_len = sizeof(client_addr);
@@ -62,6 +190,28 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             log_error("accept error: %s", strerror(errno));
             break;
+        }
+
+        if (g_draining) {
+            close(client_fd);
+            continue;
+        }
+
+        char ip_str[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str));
+
+        if (g_cfg->max_connections > 0 && get_total_active_connections(g_cfg) >= g_cfg->max_connections) {
+            log_warn("Max connections (%d) reached — rejecting client %s", g_cfg->max_connections, ip_str);
+            close(client_fd);
+            continue;
+        }
+
+        if (svc->max_conn_rate > 0 && rl) {
+            if (!ratelimit_check(rl, client_addr.sin_addr.s_addr)) {
+                log_warn("Rate limit exceeded for %s — rejecting", ip_str);
+                close(client_fd);
+                continue;
+            }
         }
 
         if (make_socket_nonblocking(client_fd) < 0) {
@@ -76,7 +226,6 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
             continue;
         }
 
-        /* Initiate non-blocking connection to backend */
         int backend_fd = connect_to_backend(b->host, b->port);
         if (backend_fd < 0) {
             log_error("Failed to initiate connection to backend %s:%d", b->host, b->port);
@@ -96,15 +245,9 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
             continue;
         }
 
-        /* Hack for Phase 2: since connection_create uses the legacy event_loop_add(..., pair), 
-         * which sets handler to NULL, we manually patch the handler.
-         * In a proper implementation, connection.c would be updated to use event_loop_add_fd.
-         * Or our dispatch loop can treat NULL handler as a connection pair. */
         event_loop_mod_fd(g_loop, client_fd, EV_READ, on_connection_event, pair);
         event_loop_mod_fd(g_loop, backend_fd, is_connecting ? EV_WRITE : EV_READ, on_connection_event, pair);
 
-        char ip_str[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str));
         log_info("New connection accepted from %s:%d (client_fd=%d <-> backend_fd=%d)",
                ip_str, ntohs(client_addr.sin_port), client_fd, backend_fd);
     }
@@ -127,54 +270,74 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    gateway_config *cfg = config_load(config_path);
-    if (!cfg) {
+    g_cfg = config_load(config_path);
+    if (!g_cfg) {
         fprintf(stderr, "[gateway] Failed to load configuration from %s\n", config_path);
         return EXIT_FAILURE;
     }
 
-    event_loop_setup_signals(&g_running);
+    setup_signals();
 
     g_loop = event_loop_create(1024);
     if (!g_loop) {
-        config_free(cfg);
+        config_free(g_cfg);
         return EXIT_FAILURE;
     }
 
-    /* Create one listener per service */
-    int *listen_fds = malloc(sizeof(int) * cfg->service_count);
-    for (int i = 0; i < cfg->service_count; i++) {
-        service_config *svc = &cfg->services[i];
+    g_listen_fds = malloc(sizeof(int) * g_cfg->service_count);
+    g_listener_ctxs = malloc(sizeof(listener_ctx_t) * g_cfg->service_count);
+    
+    for (int i = 0; i < g_cfg->service_count; i++) {
+        service_config *svc = &g_cfg->services[i];
         
-        listen_fds[i] = create_listener(svc->listen_port);
-        if (listen_fds[i] < 0) {
+        g_listener_ctxs[i].svc = svc;
+        g_listener_ctxs[i].rl = (svc->max_conn_rate > 0) ? ratelimit_create(svc->max_conn_rate, 1024) : NULL;
+
+        g_listen_fds[i] = create_listener(svc->listen_port);
+        if (g_listen_fds[i] < 0) {
             log_error("Failed to create listener for service %s on port %d", svc->name, svc->listen_port);
             continue;
         }
 
-        if (event_loop_add_fd(g_loop, listen_fds[i], EV_READ, on_client_accept, svc) < 0) {
+        if (event_loop_add_fd(g_loop, g_listen_fds[i], EV_READ, on_client_accept, &g_listener_ctxs[i]) < 0) {
             log_error("Failed to register listening socket for %s", svc->name);
-            close(listen_fds[i]);
+            close(g_listen_fds[i]);
+            g_listen_fds[i] = -1;
             continue;
         }
         
         log_info("Service '%s' listening on %s:%d", svc->name, svc->listen_host, svc->listen_port);
     }
 
-    /* Start health checker — probes all backends on each service's interval */
-    health_checker_t *hc = health_checker_create(cfg, g_loop);
+    health_checker_t *hc = health_checker_create(g_cfg, g_loop);
     if (!hc) {
         log_error("Failed to create health checker — exiting");
         event_loop_destroy(g_loop);
-        config_free(cfg);
-        free(listen_fds);
+        config_free(g_cfg);
+        free(g_listen_fds);
+        free(g_listener_ctxs);
         return EXIT_FAILURE;
     }
 
-    log_info("Traffic Gateway started with %d services", cfg->service_count);
+    log_info("Traffic Gateway started with %d services", g_cfg->service_count);
 
-    /* Pure dispatcher loop */
+    time_t last_tick = time(NULL);
+
     while (g_running) {
+        if (g_draining) {
+            if (get_total_active_connections(g_cfg) == 0 || 
+               (g_cfg->drain_timeout > 0 && time(NULL) - g_drain_start >= g_cfg->drain_timeout)) {
+                log_info("Drain complete or timeout reached. Exiting.");
+                g_running = 0;
+                break;
+            }
+        }
+
+        if (g_reload) {
+            g_reload = 0;
+            handle_hot_reload(config_path);
+        }
+
         int n = event_loop_wait(g_loop, 500);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -188,29 +351,38 @@ int main(int argc, char *argv[]) {
             if (ctx && ctx->handler) {
                 ctx->handler(ctx->fd, events, ctx->user_ctx);
             } else if (ctx && ctx->user_ctx) {
-                /* Legacy fallback for connection.c which doesn't set a handler yet */
                 connection_on_event((connection_pair_t *)ctx->user_ctx, ctx->fd, events);
             }
         }
 
-        /* Drive health probes — fires at most once per health_interval per service */
         health_check_maybe_tick(hc);
+        
+        time_t now = time(NULL);
+        if (now - last_tick >= 1) {
+            last_tick = now;
+            connection_check_all_timeouts(g_cfg->idle_timeout);
+            for (int i = 0; i < g_cfg->service_count; i++) {
+                if (g_listener_ctxs[i].rl) ratelimit_tick(g_listener_ctxs[i].rl);
+            }
+        }
     }
 
     log_info("Shutting down cleanly...");
 
     health_checker_destroy(hc);
     
-    for (int i = 0; i < cfg->service_count; i++) {
-        if (listen_fds[i] >= 0) {
-            event_loop_del(g_loop, listen_fds[i]);
-            close(listen_fds[i]);
+    for (int i = 0; i < g_cfg->service_count; i++) {
+        if (g_listen_fds[i] >= 0) {
+            event_loop_del(g_loop, g_listen_fds[i]);
+            close(g_listen_fds[i]);
         }
+        if (g_listener_ctxs[i].rl) ratelimit_destroy(g_listener_ctxs[i].rl);
     }
-    free(listen_fds);
+    free(g_listen_fds);
+    free(g_listener_ctxs);
     
     event_loop_destroy(g_loop);
-    config_free(cfg);
+    config_free(g_cfg);
     
     log_info("Goodbye!");
     return EXIT_SUCCESS;
