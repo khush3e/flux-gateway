@@ -89,25 +89,26 @@ void health_on_probe_event(int fd, uint32_t events, void *ctx) {
     backend        *b   = pc->b;
     service_config *svc = pc->svc;
 
-    /* Unregister and close the probe fd regardless of outcome */
+    /* Evaluate SO_ERROR BEFORE closing fd — getsockopt on a closed fd
+     * always returns EBADF, which would incorrectly look like a failure. */
+    int success = 0;
+    if (!(events & EV_ERR)) {
+        int       err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+            success = 1;
+        }
+    }
+
+    /* Now safe to unregister and close the probe fd */
     event_loop_del(pc->hc->loop, fd);
     close(fd);
     b->probe_fd = -1;
 
-    /* Evaluate connection result */
-    if (events & EV_ERR) {
-        /* epoll/poll reported an error on the fd itself */
-        record_failure(svc, b);
-        free(pc);
-        return;
-    }
-
-    int       err = 0;
-    socklen_t len = sizeof(err);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
-        record_failure(svc, b);
-    } else {
+    if (success) {
         record_success(svc, b);
+    } else {
+        record_failure(svc, b);
     }
 
     free(pc);
