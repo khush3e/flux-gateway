@@ -13,6 +13,7 @@
 #include "net.h"
 #include "log.h"
 
+#include <stdio.h>    /* perror() */
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
