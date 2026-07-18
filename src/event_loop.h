@@ -17,15 +17,16 @@
  *   event_loop_setup_signals(&running);
  *
  *   event_loop_t *loop = event_loop_create(128);
- *   event_loop_add(loop, listen_fd, EV_READ, NULL);
+ *   event_loop_add_fd(loop, listen_fd, EV_READ, on_client_accept, svc);
  *
  *   while (running) {
  *       int n = event_loop_wait(loop, 500);
  *       for (int i = 0; i < n; i++) {
- *           int      fd  = event_loop_fd(loop, i);
- *           uint32_t ev  = event_loop_events(loop, i);
- *           void    *ctx = event_loop_udata(loop, i);
- *           // handle fd ...
+ *           fd_ctx_t *ctx = event_loop_ctx(loop, i);
+ *           uint32_t ev   = event_loop_events(loop, i);
+ *           if (ctx && ctx->handler) {
+ *               ctx->handler(ctx->fd, ev, ctx->user_ctx);
+ *           }
  *       }
  *   }
  *   event_loop_destroy(loop);
@@ -45,6 +46,15 @@
 /* ── Opaque handle ──────────────────────────────────────────────────────── */
 typedef struct event_loop event_loop_t;
 
+/* ── Dispatch Callback ──────────────────────────────────────────────────── */
+typedef void (*fd_handler)(int fd, uint32_t events, void *ctx);
+
+typedef struct {
+    int fd;
+    fd_handler handler;
+    void *user_ctx;
+} fd_ctx_t;
+
 /* ── Lifecycle ──────────────────────────────────────────────────────────── */
 
 /** Allocate an event loop able to track up to @max_fds descriptors.
@@ -56,11 +66,17 @@ void event_loop_destroy(event_loop_t *loop);
 
 /* ── Registration ───────────────────────────────────────────────────────── */
 
-/** Start watching @fd for @events.  @udata is returned by
- *  event_loop_udata() when @fd fires.  Returns 0 / -1. */
+/** Start watching @fd for @events. @handler and @ctx will be provided in
+ *  event_loop_ctx() when @fd fires. Returns 0 / -1. */
+int event_loop_add_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx);
+
+/** Legacy API (mapped to event_loop_add_fd with NULL handler) */
 int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata);
 
 /** Change the event mask and/or udata for an already-registered @fd. */
+int event_loop_mod_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx);
+
+/** Legacy API (mapped to event_loop_mod_fd preserving existing handler) */
 int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata);
 
 /** Stop watching @fd.  Returns 0 / -1. */
@@ -83,8 +99,8 @@ int      event_loop_fd(event_loop_t *loop, int i);
 /** EV_* flags that fired for the i-th ready fd. */
 uint32_t event_loop_events(event_loop_t *loop, int i);
 
-/** User-data pointer registered for the i-th ready fd. */
-void    *event_loop_udata(event_loop_t *loop, int i);
+/** Context pointer registered for the i-th ready fd. */
+fd_ctx_t *event_loop_ctx(event_loop_t *loop, int i);
 
 /* ── Signal utilities ───────────────────────────────────────────────────── */
 
