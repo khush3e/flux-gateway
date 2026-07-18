@@ -1,10 +1,10 @@
 /*
- * echo_server.c — Standalone TCP echo server for backend testing.
+ * echo_server.c — Standalone concurrent TCP echo server for backend testing.
  *
  * Usage:  ./bin/echo_server <port>
  *
- * Accepts one connection at a time in a simple loop.
- * Reads bytes from the client and writes them straight back.
+ * Uses select() to handle many connections concurrently.
+ * Reads bytes from each client and writes them straight back.
  * Clean shutdown on SIGINT / SIGTERM.
  */
 
@@ -17,45 +17,16 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 
-#define BUF_SIZE 4096
+#define BUF_SIZE  4096
+#define MAX_CONNS 1024
 
 static volatile int g_running = 1;
 
 static void handle_signal(int sig) {
     (void)sig;
     g_running = 0;
-}
-
-/* Read from client, write every byte back until disconnect or error. */
-static void echo_loop(int client_fd) {
-    char buf[BUF_SIZE];
-
-    while (g_running) {
-        ssize_t n = read(client_fd, buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR)                       continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            perror("read");
-            break;
-        }
-        if (n == 0) {
-            printf("[echo] client disconnected\n");
-            break;
-        }
-
-        /* Write all received bytes back (guard against partial writes). */
-        ssize_t total = 0;
-        while (total < n) {
-            ssize_t w = write(client_fd, buf + total, (size_t)(n - total));
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                perror("write");
-                return;
-            }
-            total += w;
-        }
-    }
 }
 
 int main(int argc, char *argv[]) {
@@ -70,33 +41,101 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    /* Register graceful-shutdown signals. */
     signal(SIGINT,  handle_signal);
     signal(SIGTERM, handle_signal);
 
-    /* create_listener() already sets O_NONBLOCK on the fd. */
     int listen_fd = create_listener(port);
     if (listen_fd < 0) return EXIT_FAILURE;
 
     printf("[echo] listening on port %d\n", port);
     fflush(stdout);
 
+    /* Track all active client fds */
+    int clients[MAX_CONNS];
+    for (int i = 0; i < MAX_CONNS; i++) clients[i] = -1;
+
+    char buf[BUF_SIZE];
+
     while (g_running) {
-        int client_fd = accept(listen_fd, NULL, NULL);
-        if (client_fd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;          /* non-blocking listener: retry */
-            perror("accept");
+        fd_set rfds, wfds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+
+        FD_SET(listen_fd, &rfds);
+        int max_fd = listen_fd;
+
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (clients[i] >= 0) {
+                FD_SET(clients[i], &rfds);
+                if (clients[i] > max_fd) max_fd = clients[i];
+            }
+        }
+
+        struct timeval tv = {1, 0};
+        int n = select(max_fd + 1, &rfds, &wfds, NULL, &tv);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            perror("select");
             break;
         }
 
-        printf("[echo] accepted connection fd=%d\n", client_fd);
-        fflush(stdout);
-        echo_loop(client_fd);
-        close(client_fd);
+        /* Accept new connections */
+        if (FD_ISSET(listen_fd, &rfds)) {
+            int cfd = accept(listen_fd, NULL, NULL);
+            if (cfd >= 0) {
+                int placed = 0;
+                for (int i = 0; i < MAX_CONNS; i++) {
+                    if (clients[i] < 0) {
+                        clients[i] = cfd;
+                        placed = 1;
+                        printf("[echo] accepted connection fd=%d\n", cfd);
+                        fflush(stdout);
+                        break;
+                    }
+                }
+                if (!placed) {
+                    fprintf(stderr, "[echo] too many connections, dropping fd=%d\n", cfd);
+                    close(cfd);
+                }
+            }
+        }
+
+        /* Service existing clients */
+        for (int i = 0; i < MAX_CONNS; i++) {
+            int cfd = clients[i];
+            if (cfd < 0) continue;
+
+            if (FD_ISSET(cfd, &rfds)) {
+                ssize_t r = read(cfd, buf, sizeof(buf));
+                if (r <= 0) {
+                    /* EOF or error */
+                    printf("[echo] client fd=%d disconnected\n", cfd);
+                    fflush(stdout);
+                    close(cfd);
+                    clients[i] = -1;
+                    continue;
+                }
+                /* Echo all bytes back */
+                ssize_t written = 0;
+                while (written < r) {
+                    ssize_t w = write(cfd, buf + written, (size_t)(r - written));
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        perror("write");
+                        close(cfd);
+                        clients[i] = -1;
+                        break;
+                    }
+                    written += w;
+                }
+            }
+        }
     }
 
     close(listen_fd);
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (clients[i] >= 0) close(clients[i]);
+    }
     printf("[echo] shut down cleanly\n");
     return EXIT_SUCCESS;
 }

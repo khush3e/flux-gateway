@@ -15,15 +15,15 @@ dd if=/dev/urandom of=$TEST_FILE bs=1024 count=100 2>/dev/null
 mkdir -p $OUT_DIR
 rm -f $OUT_DIR/*
 
+echo "Compiling client..."
+gcc -O2 tests/stress_client.c -o tests/stress_client
+
 echo "Spawning $CONCURRENCY concurrent connections to localhost:$PORT..."
 pids=""
 
 for i in $(seq 1 $CONCURRENCY); do
-    # Pipe file to nc. We use timeout to prevent hanging forever.
-    # Note: On some systems nc exits on EOF, on others it doesn't. 
-    # Using 'socat' or python is better, but since it's a shell script, we'll try nc with a small timeout.
     (
-        cat $TEST_FILE | timeout 10 nc localhost $PORT > $OUT_DIR/out_$i.bin
+        ./tests/stress_client $PORT $TEST_FILE $OUT_DIR/out_$i.bin
     ) &
     pids="$pids $!"
 done
