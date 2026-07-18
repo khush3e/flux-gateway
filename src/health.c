@@ -145,9 +145,6 @@ void health_check_maybe_tick(health_checker_t *hc) {
                 continue;
             }
 
-            /* Apply the per-socket send timeout so a stalled probe expires */
-            set_socket_send_timeout(probe_fd, svc->health_timeout);
-
             probe_ctx_t *pc = malloc(sizeof(*pc));
             if (!pc) {
                 /* Out of memory — close probe and skip this cycle */
