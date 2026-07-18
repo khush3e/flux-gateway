@@ -148,8 +148,11 @@ static char *build_stats_dump(stats_t *s) {
             format_bytes(b->bytes_in,  bin,  sizeof(bin));
             format_bytes(b->bytes_out, bout, sizeof(bout));
 
+            char host_port[300];
+            snprintf(host_port, sizeof(host_port), "%s:%d", b->host, b->port);
+
             APPEND("  backend %-22s  %-4s  active=%-5d  total=%-8llu  bytes_in=%-10s  bytes_out=%s\n",
-                   b->host,
+                   host_port,
                    b->healthy ? "UP" : "DOWN",
                    b->active_connections,
                    (unsigned long long)b->total_connections,
