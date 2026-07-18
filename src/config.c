@@ -42,6 +42,10 @@ static void apply_key(service_config *svc, const char *key, const char *val) {
         b->healthy = true;
         b->weight  = 1;
         parse_addr(val, b->host, &b->port);
+    } else if (strcmp(key, "weight") == 0) {
+        if (svc->backend_count > 0) {
+            svc->backends[svc->backend_count - 1].weight = atoi(val);
+        }
     } else if (strcmp(key, "strategy") == 0) {
         /* Stored but ignored by lb.c until Phase 4 */
         if (strcmp(val, "least_conn") == 0)       svc->strategy = LB_LEAST_CONN;
