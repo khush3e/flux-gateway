@@ -17,6 +17,7 @@ struct connection_pair {
     event_loop_t *loop;
     int           client_fd;
     int           backend_fd;
+    backend      *b;
 
     /* Client -> Backend buffer */
     buffer_t     *c2b_buf;
@@ -61,7 +62,7 @@ static void update_event_masks(connection_pair_t *pair) {
     event_loop_mod(pair->loop, pair->backend_fd, backend_events, pair);
 }
 
-connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd, int backend_is_connecting) {
+connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd, int backend_is_connecting, backend *b) {
     connection_pair_t *pair = calloc(1, sizeof(*pair));
     if (!pair) {
         perror("calloc connection_pair");
@@ -72,6 +73,7 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
     pair->client_fd = client_fd;
     pair->backend_fd = backend_fd;
     pair->backend_connecting = backend_is_connecting;
+    pair->b = b;
 
     pair->c2b_buf = buffer_create(4096, 65536);
     pair->b2c_buf = buffer_create(4096, 65536);
@@ -105,6 +107,10 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
 
 void connection_close(connection_pair_t *pair) {
     if (!pair) return;
+
+    if (pair->b && pair->b->active_connections > 0) {
+        pair->b->active_connections--;
+    }
 
     if (pair->client_fd >= 0) {
         event_loop_del(pair->loop, pair->client_fd);

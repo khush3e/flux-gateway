@@ -12,6 +12,7 @@
 #define CONNECTION_H
 
 #include "event_loop.h"
+#include "config.h"
 #include <stddef.h>
 
 #define RELAY_BUF_SIZE 16384
@@ -23,7 +24,7 @@ typedef struct connection_pair connection_pair_t;
  * and newly initiated @backend_fd. Registers both file descriptors with @loop.
  * Returns NULL on failure.
  */
-connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd, int backend_is_connecting);
+connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd, int backend_is_connecting, backend *b);
 
 /**
  * Handle ready events triggered by the event loop for a specific descriptor

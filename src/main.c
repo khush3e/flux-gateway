@@ -86,9 +86,10 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
         b->active_connections++;
 
         int is_connecting = (errno == EINPROGRESS) ? 1 : 0;
-        connection_pair_t *pair = connection_create(g_loop, client_fd, backend_fd, is_connecting);
+        connection_pair_t *pair = connection_create(g_loop, client_fd, backend_fd, is_connecting, b);
         if (!pair) {
             log_error("Failed to allocate connection pair");
+            b->active_connections--;
             close(client_fd);
             close(backend_fd);
             continue;
