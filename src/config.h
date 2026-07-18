@@ -78,6 +78,9 @@ typedef struct {
     int             max_connections;  // 0 = unlimited. Global cap.
     int             drain_timeout;    // seconds, default 30
     int             idle_timeout;     // seconds, 0 = disabled. Close idle connections.
+    
+    /* Phase 8 (Multi-Process) */
+    int             workers;          // 0 = auto (defaults to CPU count)
 } gateway_config;
 
 /* ── Functions ──────────────────────────────────────────────────────────── */

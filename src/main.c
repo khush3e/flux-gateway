@@ -25,6 +25,8 @@
 #include <arpa/inet.h>
 #include <signal.h>
 #include <time.h>
+#include <sys/wait.h>
+#include "worker.h"
 
 static volatile int g_running = 1;
 static volatile int g_draining = 0;
@@ -34,6 +36,7 @@ static time_t g_drain_start = 0;
 static event_loop_t *g_loop = NULL;
 static gateway_config *g_cfg = NULL;
 static stats_t      *g_stats  = NULL;
+static const char   *g_config_path = NULL;
 
 /*
  * listener_ctx_t — Phase 6 wrapper so on_client_accept can reach both
@@ -263,69 +266,31 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
     }
 }
 
-int main(int argc, char *argv[]) {
-    const char *config_path = NULL;
-    const char *log_level_str = NULL;  /* Phase 6 */
-    const char *log_file      = NULL;  /* Phase 7: daemon mode log file */
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            config_path = argv[++i];
-        } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
-            log_level_str = argv[++i];   /* Phase 6 */
-        } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
-            log_file = argv[++i];        /* Phase 7 */
-        } else {
-            print_usage(argv[0]);
-            return EXIT_FAILURE;
-        }
-    }
 
-    if (!config_path) {
-        print_usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    /* Phase 6: initialise structured logger before any log_* calls */
-    log_level_t level = log_level_str ? log_level_from_string(log_level_str) : LOG_INFO;
-    log_init(level, log_file);
-
-    g_cfg = config_load(config_path);
-    if (!g_cfg) {
-        fprintf(stderr, "[gateway] Failed to load configuration from %s\n", config_path);
-        return EXIT_FAILURE;
-    }
-
+void worker_run(int id, gateway_config *cfg, int *listen_fds) {
+    g_cfg = cfg;
+    g_listen_fds = listen_fds;
+    
     setup_signals();
 
     g_loop = event_loop_create(1024);
     if (!g_loop) {
-        config_free(g_cfg);
-        log_close();
-        return EXIT_FAILURE;
+        log_error("Worker %d failed to create event loop", id);
+        exit(1);
     }
 
     /* Phase 6: create stats instance (admin endpoint created here if admin_port > 0) */
     g_stats = stats_create(g_cfg, g_loop, time(NULL));
     if (!g_stats) {
-        log_error("Failed to create stats instance — exiting");
-        event_loop_destroy(g_loop);
-        config_free(g_cfg);
-        log_close();
-        return EXIT_FAILURE;
+        log_error("Worker %d failed to create stats instance", id);
+        exit(1);
     }
 
-    g_listen_fds = malloc(sizeof(int) * g_cfg->service_count);
     g_listener_ctxs = malloc(sizeof(listener_ctx_t) * g_cfg->service_count);
-    if (!g_listener_ctxs || !g_listen_fds) {
-        log_error("Out of memory allocating listener arrays");
-        stats_destroy(g_stats);
-        event_loop_destroy(g_loop);
-        config_free(g_cfg);
-        free(g_listener_ctxs);
-        free(g_listen_fds);
-        log_close();
-        return EXIT_FAILURE;
+    if (!g_listener_ctxs) {
+        log_error("Worker %d out of memory", id);
+        exit(1);
     }
     
     for (int i = 0; i < g_cfg->service_count; i++) {
@@ -335,12 +300,7 @@ int main(int argc, char *argv[]) {
         g_listener_ctxs[i].stats = g_stats;
         g_listener_ctxs[i].rl = (svc->max_conn_rate > 0) ? ratelimit_create(svc->max_conn_rate, 1024) : NULL;
 
-        g_listen_fds[i] = -1;
-        g_listen_fds[i] = create_listener(svc->listen_port);
-        if (g_listen_fds[i] < 0) {
-            log_error("Failed to create listener for service %s on port %d", svc->name, svc->listen_port);
-            continue;
-        }
+        if (g_listen_fds[i] < 0) continue;
 
         if (event_loop_add_fd(g_loop, g_listen_fds[i], EV_READ, on_client_accept, &g_listener_ctxs[i]) < 0) {
             log_error("Failed to register listening socket for %s", svc->name);
@@ -349,7 +309,6 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        log_info("Service '%s' listening on %s:%d", svc->name, svc->listen_host, svc->listen_port);
     }
 
     health_checker_t *hc = health_checker_create(g_cfg, g_loop);
@@ -359,10 +318,10 @@ int main(int argc, char *argv[]) {
         config_free(g_cfg);
         free(g_listen_fds);
         free(g_listener_ctxs);
-        return EXIT_FAILURE;
+        exit(1);
     }
 
-    log_info("Traffic Gateway started with %d services", g_cfg->service_count);
+    log_info("Worker %d started with %d services", id, g_cfg->service_count);
 
     time_t last_tick = time(NULL);
 
@@ -378,7 +337,7 @@ int main(int argc, char *argv[]) {
 
         if (g_reload) {
             g_reload = 0;
-            handle_hot_reload(config_path);
+            handle_hot_reload(g_config_path);
         }
 
         int n = event_loop_wait(g_loop, 500);
@@ -410,27 +369,116 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    log_info("Shutting down cleanly...");
+    log_info("Worker %d shutting down cleanly...", id);
 
     health_checker_destroy(hc);
-    /* Phase 6: destroy stats before closing listener fds */
     stats_destroy(g_stats);
     g_stats = NULL;
 
     for (int i = 0; i < g_cfg->service_count; i++) {
         if (g_listen_fds[i] >= 0) {
             event_loop_del(g_loop, g_listen_fds[i]);
-            close(g_listen_fds[i]);
+            /* Do not close g_listen_fds in worker, they are owned by coordinator */
         }
         if (g_listener_ctxs[i].rl) ratelimit_destroy(g_listener_ctxs[i].rl);
     }
 
-    free(g_listen_fds);
     free(g_listener_ctxs);
-    
     event_loop_destroy(g_loop);
+    exit(0);
+}
+
+int main(int argc, char *argv[]) {
+    const char *log_level_str = NULL;
+    const char *log_file      = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            g_config_path = argv[++i];
+        } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
+            log_level_str = argv[++i];
+        } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
+            log_file = argv[++i];
+        } else {
+            print_usage(argv[0]);
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (!g_config_path) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    log_level_t level = log_level_str ? log_level_from_string(log_level_str) : LOG_INFO;
+    log_init(level, log_file);
+
+    g_cfg = config_load(g_config_path);
+    if (!g_cfg) {
+        fprintf(stderr, "[gateway] Failed to load configuration from %s\n", g_config_path);
+        return EXIT_FAILURE;
+    }
+
+    /* Pre-bind listen fds in coordinator */
+    g_listen_fds = malloc(sizeof(int) * g_cfg->service_count);
+    for (int i = 0; i < g_cfg->service_count; i++) {
+        g_listen_fds[i] = create_listener(g_cfg->services[i].listen_port);
+        if (g_listen_fds[i] < 0) {
+            log_error("Coordinator failed to bind port %d", g_cfg->services[i].listen_port);
+            return EXIT_FAILURE;
+        }
+        log_info("Service '%s' listening on %s:%d (SO_REUSEPORT)", g_cfg->services[i].name, g_cfg->services[i].listen_host, g_cfg->services[i].listen_port);
+    }
+
+    int workers_count = g_cfg->workers;
+    if (workers_count <= 0) {
+        workers_count = sysconf(_SC_NPROCESSORS_ONLN);
+        if (workers_count <= 0) workers_count = 1;
+    }
+
+    worker_t **workers = calloc(workers_count, sizeof(worker_t*));
+    for (int i = 0; i < workers_count; i++) {
+        workers[i] = worker_spawn(i, g_cfg, g_listen_fds);
+    }
+
+    setup_signals();
+    log_info("Traffic Gateway Coordinator started. Spawning %d workers.", workers_count);
+
+    while (g_running) {
+        if (g_draining) {
+            log_info("Coordinator draining... sending SIGTERM to %d workers", workers_count);
+            for (int i=0; i<workers_count; i++) if (workers[i]) kill(workers[i]->pid, SIGTERM);
+            while (wait(NULL) > 0);
+            break;
+        }
+        if (g_reload) {
+            g_reload = 0;
+            log_info("Coordinator reloading... sending SIGHUP to %d workers", workers_count);
+            for (int i=0; i<workers_count; i++) if (workers[i]) kill(workers[i]->pid, SIGHUP);
+        }
+
+        int status;
+        pid_t dead = waitpid(-1, &status, WNOHANG);
+        if (dead > 0) {
+            for (int i=0; i<workers_count; i++) {
+                if (workers[i] && workers[i]->pid == dead) {
+                    log_warn("Worker %d (pid %d) crashed — restarting", i, dead);
+                    free(workers[i]);
+                    workers[i] = worker_spawn(i, g_cfg, g_listen_fds);
+                }
+            }
+        }
+        usleep(100000);
+    }
+
+    for (int i = 0; i < g_cfg->service_count; i++) {
+        if (g_listen_fds[i] >= 0) close(g_listen_fds[i]);
+    }
+    free(g_listen_fds);
+    free(workers);
     config_free(g_cfg);
+
     log_info("Goodbye!");
-    log_close();  /* Phase 6: flush and close log file if open */
+    log_close();
     return EXIT_SUCCESS;
 }

@@ -76,6 +76,8 @@ static void apply_global_key(gateway_config *cfg, const char *key, const char *v
         cfg->drain_timeout = atoi(val);
     } else if (strcmp(key, "idle_timeout") == 0) {
         cfg->idle_timeout = atoi(val);
+    } else if (strcmp(key, "workers") == 0) {
+        cfg->workers = atoi(val);
     }
     /* Silently skip unknown global keys */
 }

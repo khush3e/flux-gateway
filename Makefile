@@ -15,7 +15,8 @@ GATEWAY_SRCS := $(SRC_DIR)/main.c $(SRC_DIR)/event_loop.c \
                 $(SRC_DIR)/connection.c $(SRC_DIR)/buffer.c \
                 $(SRC_DIR)/config.c $(SRC_DIR)/lb.c \
                 $(SRC_DIR)/health.c $(SRC_DIR)/ratelimit.c \
-                $(SRC_DIR)/log.c $(SRC_DIR)/stats.c $(CORE_SRCS)
+                $(SRC_DIR)/log.c $(SRC_DIR)/stats.c \
+                $(SRC_DIR)/worker.c $(CORE_SRCS)
 ECHO_SRCS := $(TEST_DIR)/echo_server.c $(CORE_SRCS)
 
 GATEWAY_BIN := $(BIN_DIR)/gateway
