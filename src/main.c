@@ -98,8 +98,8 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
          * which sets handler to NULL, we manually patch the handler.
          * In a proper implementation, connection.c would be updated to use event_loop_add_fd.
          * Or our dispatch loop can treat NULL handler as a connection pair. */
-        event_loop_mod(g_loop, client_fd, EV_READ, on_connection_event, pair);
-        event_loop_mod(g_loop, backend_fd, is_connecting ? EV_WRITE : EV_READ, on_connection_event, pair);
+        event_loop_mod_fd(g_loop, client_fd, EV_READ, on_connection_event, pair);
+        event_loop_mod_fd(g_loop, backend_fd, is_connecting ? EV_WRITE : EV_READ, on_connection_event, pair);
 
         char ip_str[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str));

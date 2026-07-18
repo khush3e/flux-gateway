@@ -11,7 +11,7 @@ BIN_DIR := bin
 
 # Phase 1 sources
 CORE_SRCS := $(SRC_DIR)/net.c
-GATEWAY_SRCS := $(SRC_DIR)/main.c $(SRC_DIR)/event_loop.c $(SRC_DIR)/connection.c $(CORE_SRCS)
+GATEWAY_SRCS := $(SRC_DIR)/main.c $(SRC_DIR)/event_loop.c $(SRC_DIR)/connection.c $(SRC_DIR)/config.c $(SRC_DIR)/lb.c $(CORE_SRCS)
 ECHO_SRCS := $(TEST_DIR)/echo_server.c $(CORE_SRCS)
 
 GATEWAY_BIN := $(BIN_DIR)/gateway

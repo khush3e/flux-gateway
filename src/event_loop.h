@@ -74,7 +74,10 @@ int event_loop_add_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler ha
 int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata);
 
 /** Change the event mask and/or udata for an already-registered @fd. */
-int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx);
+int event_loop_mod_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx);
+
+/** Legacy API (mapped to event_loop_mod_fd preserving existing handler) */
+int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata);
 
 /** Stop watching @fd.  Returns 0 / -1. */
 int event_loop_del(event_loop_t *loop, int fd);

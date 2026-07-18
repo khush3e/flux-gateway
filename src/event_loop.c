@@ -201,7 +201,7 @@ int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
     return event_loop_add_fd(loop, fd, events, NULL, udata);
 }
 
-int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
+int event_loop_mod_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
     if (fd < 0 || fd >= loop->slot_cap || loop->slots[fd].fd < 0) return -1;
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -213,6 +213,11 @@ int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, fd_handler handl
     loop->slots[fd].handler  = handler;
     loop->slots[fd].user_ctx = ctx;
     return 0;
+}
+
+int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+    if (fd < 0 || fd >= loop->slot_cap || loop->slots[fd].fd < 0) return -1;
+    return event_loop_mod_fd(loop, fd, events, loop->slots[fd].handler, udata);
 }
 
 int event_loop_del(event_loop_t *loop, int fd) {
@@ -285,13 +290,19 @@ int event_loop_add(event_loop_t *loop, int fd, uint32_t events, void *udata) {
     return event_loop_add_fd(loop, fd, events, NULL, udata);
 }
 
-int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
+int event_loop_mod_fd(event_loop_t *loop, int fd, uint32_t events, fd_handler handler, void *ctx) {
     int idx = find_slot(loop, fd);
     if (idx < 0) return -1;
     loop->pfds[idx].events = ev_to_poll(events);
     loop->slots[idx].handler  = handler;
     loop->slots[idx].user_ctx = ctx;
     return 0;
+}
+
+int event_loop_mod(event_loop_t *loop, int fd, uint32_t events, void *udata) {
+    int idx = find_slot(loop, fd);
+    if (idx < 0) return -1;
+    return event_loop_mod_fd(loop, fd, events, loop->slots[idx].handler, udata);
 }
 
 int event_loop_del(event_loop_t *loop, int fd) {
