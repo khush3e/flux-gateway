@@ -39,8 +39,9 @@ static void apply_key(service_config *svc, const char *key, const char *val) {
         if (!svc->backends) return;
         backend *b = &svc->backends[svc->backend_count++];
         memset(b, 0, sizeof(*b));
-        b->healthy = true;
-        b->weight  = 1;
+        b->healthy  = true;
+        b->weight   = 1;
+        b->probe_fd = -1;
         parse_addr(val, b->host, &b->port);
     } else if (strcmp(key, "weight") == 0) {
         if (svc->backend_count > 0) {
@@ -120,6 +121,7 @@ gateway_config *config_load(const char *path) {
                 current_svc->health_timeout      = 2;
                 current_svc->unhealthy_threshold = 3;
                 current_svc->healthy_threshold   = 2;
+                memset(&current_svc->last_health_tick, 0, sizeof(current_svc->last_health_tick));
             } else if (strcmp(section, "admin") == 0) {
                 current_svc = NULL; /* Switch to global/admin context */
             } else {

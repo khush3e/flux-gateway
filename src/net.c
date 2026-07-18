@@ -121,3 +121,14 @@ ssize_t safe_write(int fd, const void *buf, size_t len) {
     }
     return n;
 }
+
+int set_socket_send_timeout(int fd, int timeout_sec) {
+    struct timeval tv;
+    tv.tv_sec  = timeout_sec;
+    tv.tv_usec = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+        perror("setsockopt SO_SNDTIMEO");
+        return -1;
+    }
+    return 0;
+}
