@@ -1,109 +1,186 @@
-# Traffic Gateway — Architecture Document
+# It — Architecture Document
 
 ## Overview
-Traffic Gateway is a fast, lightweight Layer 4 TCP proxy written in C11 from scratch. It is designed to act as an edge router, accepting client connections and efficiently relaying raw TCP bytes to backend services. 
 
-It operates entirely asynchronously using a single-threaded, non-blocking event loop. It has zero third-party dependencies and exclusively leverages POSIX syscalls (`socket`, `epoll`/`poll`, `read`, `write`, `connect`).
+It is a production-grade Layer 4 TCP proxy written in C11 from scratch with **zero third-party dependencies**. It acts as an edge router, accepting client connections and efficiently relaying raw TCP bytes to backend service pools.
+
+It operates using a **multi-process, non-blocking, event-driven architecture**. A coordinator process manages configuration, spawns worker processes, and monitors their health. Each worker runs its own independent event loop handling thousands of concurrent connections without threads or locks.
+
+All I/O is performed via raw POSIX/Linux syscalls: `socket`, `epoll`/`poll`, `read`, `write`, `connect`, `splice`, `fork`, `kill`, `pipe`.
 
 ---
 
 ## 1. High-Level Architecture
 
-```mermaid
-graph LR
-    C1[Client 1] -->|TCP| L1[Listener :8080]
-    C2[Client 2] -->|TCP| L1
-    C3[Client N] -->|TCP| L2[Listener :8081]
-    
-    subgraph Traffic Gateway
-        L1 -->|Dispatch| EL[Event Loop]
-        L2 -->|Dispatch| EL
-        EL -->|on_accept| LB[Load Balancer]
-        LB -->|Connects| CP[Connection Pair Relay]
-    end
-    
-    CP -->|TCP| B1[Backend 1 (Web)]
-    CP -->|TCP| B2[Backend 2 (API)]
 ```
-
-### Components
-
-- **Configuration Parser (`config.c`)**: Reads an INI-style `gateway.conf` file at startup. Parses `[service:*]` blocks to define which ports to listen on and what backend pools are associated with those services.
-- **Event Loop (`event_loop.c`)**: A cross-platform I/O multiplexer abstracting Linux's `epoll(7)` and POSIX `poll(2)`. It uses a dynamic dispatch table mapping File Descriptors (FDs) to `fd_handler` callbacks.
-- **Listeners (`main.c`)**: Non-blocking server sockets bound to the ports defined in the config. They are registered with the event loop to fire an `on_client_accept` callback when a new client connects.
-- **Load Balancer (`lb.c`)**: When a client connects, the load balancer is queried to select a specific backend node from a service's pool.
-- **Connection Pair (`connection.c`)**: The core proxy engine. A struct that maps exactly 1 client socket to 1 backend socket, managing the bidirectional flow of bytes and the lifecycle of the TCP connection.
-- **Dynamic Buffer (`buffer.c`)**: A dynamically resizing ring-buffer used to absorb throughput mismatches (backpressure) between the client and the backend.
+Clients              Coordinator Process          Worker Processes           Backends
+                     ┌─────────────────────┐      ┌──────────────────┐
+Client 1 ──────────► │  Socket Listeners   │      │   Event Loop     │ ──►  :9001 ✅
+                     │  :8080 :8081 :5555  │      │   (epoll/poll)   │
+Client 2 ──────────► │                     │─────►│                  │ ──►  :9002 ✅
+                     │  Rate Limiter       │      │  Connection Pair │
+Client N ──────────► │  (Token Bucket)     │      │  Ring Buffers    │ ──►  :9003 🔴 (down)
+                     │                     │      │  Backpressure    │
+                     │  Load Balancer      │      └──────────────────┘
+                     │  RR / LC / Weighted │           Worker 2...
+                     │                     │           Worker N...
+Admin ─── (dashed) ► │  Stats Engine       │
+                     │  :8090              │      ┌──────────────────┐
+                     │                     │      │  Health Checker  │─ ── ►  probe
+                     │  Health Checker     │      │  (timerfd)       │
+                     │  Config Hot-Reload  │      └──────────────────┘
+                     └─────────────────────┘
+```
 
 ---
 
-## 2. The Event Loop Dispatch Table
+## 2. Components
 
-To guarantee extensibility without modifying the core loop, the system relies on a unified callback interface. 
+### `config.c` — Configuration Parser
+Reads an INI-style `gateway.conf` at startup. Parses `[service:*]` blocks defining listen ports, backend pools, load balancing strategy, health check intervals, and rate limits.
 
-Instead of a monolithic `switch` statement checking `if (fd == listen_fd)`, every FD registered with the event loop receives its own `fd_ctx_t` struct:
+Supports **live config hot-reloading**: sending a `SIGHUP` signal to the coordinator causes it to re-read the config file and apply changes to backend pools without dropping any active client connections.
 
+### `event_loop.c` — I/O Multiplexer
+A cross-platform abstraction over `epoll(7)` (Linux) and `poll(2)` (macOS/POSIX). Uses **edge-triggered** (`EPOLLET`) mode on Linux to reduce syscall overhead.
+
+Every registered FD receives its own `fd_ctx_t` struct with a callback:
 ```c
 typedef void (*fd_handler)(int fd, uint32_t events, void *ctx);
+typedef struct { int fd; fd_handler handler; void *user_ctx; } fd_ctx_t;
+```
+This means the main loop is a pure dispatcher. Adding new FD types (timers, signals, health probes) requires zero changes to the event loop itself.
 
-typedef struct {
-    int fd;
-    fd_handler handler;
-    void *user_ctx;
-} fd_ctx_t;
+### `connection.c` — Bidirectional TCP Relay
+The core proxy engine. One `connection_pair_t` maps exactly one client socket to one backend socket. Manages:
+- **Bidirectional byte relay** using dynamic ring buffers
+- **Backpressure**: If a target socket returns `EAGAIN`, the source is paused (EV_READ disabled) until the target drains
+- **Half-close handling**: Correctly forwards TCP `FIN` in each direction independently
+- **Idle timeout**: Closes connections that have been silent beyond `idle_timeout` seconds
+
+### `buffer.c` — Dynamic Ring Buffer
+Buffers start at 4 KB and grow up to 64 KB. This keeps memory usage low for idle connections while absorbing burst traffic. Wraps gracefully using modulo arithmetic.
+
+### `lb.c` — Load Balancer
+Three strategies, selectable per service in `gateway.conf`:
+- **Round Robin** — rotating index across the backend pool
+- **Least Connections** — picks the backend with the fewest active `connection_pair_t`s
+- **Weighted Round Robin** — assigns proportional traffic share per backend via `weight = N`
+
+Automatically skips backends marked as `DOWN` by the health checker.
+
+### `health.c` — Active Health Checker
+Uses a `timerfd` integrated into the event loop (fires every `health_interval` seconds). For each backend it attempts a non-blocking TCP `connect()`. Consecutive failures beyond `unhealthy_threshold` mark a backend `DOWN`. Consecutive successes beyond `healthy_threshold` promote it back to `UP`. Passive checks also detect failures at connection time.
+
+### `ratelimit.c` — IP Rate Limiter
+Implements a **Token Bucket** algorithm per source IP address. Configured via `max_conn_rate` per service in `gateway.conf`. Connections that exceed the rate are dropped before the backend ever sees them.
+
+### `stats.c` — Observability Engine
+Lock-free atomic counters track:
+- `total_connections`, `active_connections` (global + per backend)
+- `bytes_in`, `bytes_out` (global + per backend)
+- `backend_errors`, `health_check_failures`
+- Gateway uptime
+
+An **admin listener** on `:8090` dumps these as plain text when any client connects (`nc localhost 8090`).
+
+### `worker.c` — Multi-Process Worker Manager
+The coordinator forks one worker process per CPU core (`sysconf(_SC_NPROCESSORS_ONLN)`). Each worker independently calls `create_listener()` with `SO_REUSEPORT` set — the kernel then distributes incoming TCP `SYN` packets across all workers natively, with no userspace locking on the accept path.
+
+The coordinator monitors all workers via `waitpid()` and automatically restarts any worker that crashes.
+
+### `log.c` — Structured Logger
+Atomic, race-free writes to stderr. Format:
+```
+[2026-07-19T06:00:00Z] [INFO] Service 'web' backend 127.0.0.1:9001 marked DOWN
+```
+Configurable log levels: `DEBUG`, `INFO`, `WARN`, `ERROR`.
+
+---
+
+## 3. TCP Relay & Backpressure
+
+### Non-Blocking State Machine
+
+1. **Connect**: Backend sockets use non-blocking `connect()`, yielding `EINPROGRESS`. The event loop waits for `EV_WRITE`, then calls `getsockopt(SO_ERROR)` to confirm success.
+2. **Read**: `EV_READ` fires on the source socket. Bytes are read into the ring buffer.
+3. **Write**: An immediate flush attempt is made to the target socket. If `EAGAIN` is returned (target TCP buffer full), the bytes stay in the ring buffer.
+4. **Event Masking** (`update_event_masks`):
+   - Register `EV_WRITE` on the target to wait for drain
+   - Disable `EV_READ` on the source if the ring buffer is full
+   - Re-enable `EV_READ` once the buffer drains
+
+---
+
+## 4. Connection Lifecycle & Teardown
+
+The `connection_pair_t` tracks two independent EOF flags:
+- `client_eof`: set when `read(client_fd)` returns 0
+- `backend_eof`: set when `read(backend_fd)` returns 0
+
+**Teardown rules:**
+1. On `client_eof`: call `shutdown(backend_fd, SHUT_WR)` — tells backend the request stream is complete, but keep reading the response.
+2. On `backend_eof`: call `shutdown(client_fd, SHUT_WR)` — deliver remaining bytes to client.
+3. Only `connection_close()` (full teardown + `free()`) when **both** EOFs are set **and** both ring buffers are empty.
+4. Hard errors (`ECONNRESET`, `EPIPE`) immediately tear down the pair.
+
+---
+
+## 5. Process Lifecycle
+
+```
+main() ──► parse config ──► [--daemon: fork/setsid] ──► spawn N workers
+                                                              │
+                  ┌───────────────────────────────────────────┘
+                  │
+            worker child:
+            create_listener() [SO_REUSEPORT]
+            event_loop_create()
+            register all listener FDs
+            event_loop_run() ──► (infinite dispatch loop)
+
+coordinator:
+            waitpid() loop ──► restart crashed workers
+            SIGHUP handler ──► reload config
+            SIGTERM handler ──► broadcast SIGTERM to all workers
+                                wait for drain_timeout
+                                exit
 ```
 
-The `event_loop_wait` loop is simply a pure dispatcher:
-```c
-for (int i = 0; i < n; i++) {
-    fd_ctx_t *ctx = event_loop_ctx(g_loop, i);
-    uint32_t events = event_loop_events(g_loop, i);
-    ctx->handler(ctx->fd, events, ctx->user_ctx);
-}
+---
+
+## 6. Signal Handling
+
+| Signal | Coordinator Behaviour | Worker Behaviour |
+|--------|-----------------------|-----------------|
+| `SIGTERM` | Stops accepting, broadcasts SIGTERM to workers, waits `drain_timeout` | Drains active connections, exits cleanly |
+| `SIGHUP` | Re-reads `gateway.conf`, applies changes live | Not forwarded |
+| `SIGCHLD` | Detects crashed worker, respawns it | — |
+
+---
+
+## 7. File Map
+
 ```
+src/
+  main.c          Entry point, CLI flags, coordinator loop, signal handling
+  config.c/.h     INI config parser, SIGHUP hot-reload
+  event_loop.c/.h epoll/poll abstraction, edge-triggered mode
+  net.c/.h        Socket helpers (create_listener, connect_to_backend)
+  connection.c/.h Connection pair relay, backpressure, idle timeout
+  buffer.c/.h     Dynamic ring buffer
+  lb.c/.h         Round Robin, Least Connections, Weighted RR
+  health.c/.h     Active TCP health probing via timerfd
+  ratelimit.c/.h  Token bucket IP rate limiter
+  stats.c/.h      Lock-free metrics, admin text endpoint
+  log.c/.h        Structured atomic logger
+  worker.c/.h     Multi-process worker spawner and supervisor
 
-This guarantees that as features like Timer FDs (for health checks) or Signal FDs (for graceful shutdown) are added, the event loop itself remains untouched.
+tests/
+  echo_server.c   Minimal TCP echo backend for local testing
+  benchmark.c     Custom load generator (throughput + p50/p95/p99 latency)
+  stress_test.sh  Concurrent connection integrity test
 
----
-
-## 3. TCP Relay & Backpressure Technicalities
-
-Moving bytes efficiently between two sockets over a WAN or LAN requires careful management of TCP backpressure (e.g., when a client sends data faster than the backend can consume it).
-
-### Non-blocking State Machine
-1. **Connect**: Outbound backend sockets are strictly non-blocking. A `connect()` call immediately yields `EINPROGRESS`. The event loop waits for `EV_WRITE` on the backend FD, and then validates the connection using `getsockopt(..., SO_ERROR)`.
-2. **Read**: The loop triggers `EV_READ` on a source socket. `safe_read()` pulls bytes into the `buffer_t` ring buffer.
-3. **Write**: The loop attempts to flush the ring buffer immediately via `safe_write()`. If the OS network buffers are full, `safe_write()` returns `EAGAIN`. 
-4. **Event Masking**: 
-   - If `EAGAIN` is hit, the remaining bytes stay in the ring buffer.
-   - The connection pair modifies its event mask using `update_event_masks()` to listen for `EV_WRITE` on the target socket, and simultaneously disables `EV_READ` on the source socket if the ring buffer runs out of available space.
-   - Once the target socket fires `EV_WRITE`, the buffer drains, and `EV_READ` is re-enabled on the source.
-
-### The Ring Buffer (`buffer.c`)
-To minimize static memory overhead (handling 10,000+ connections), buffers start small (e.g., 4KB). If a burst of data arrives, the ring buffer dynamically resizes up to a hard limit (e.g., 64KB).
-When data wraps around the end of the linear memory block, the buffer gracefully handles the boundary via modulo arithmetic or double-`memcpy` chunking.
-
----
-
-## 4. Connection Lifecycle & Graceful Teardown
-
-TCP teardown is famously complex due to half-closed states (e.g., the client sends `FIN` but the backend is still sending the rest of a response).
-
-The `connection_pair_t` explicitly tracks:
-- `client_eof`: 1 if `read(client) == 0`
-- `backend_eof`: 1 if `read(backend) == 0`
-
-**Teardown Logic:**
-1. If the client disconnects (`client_eof == 1`), the proxy issues `shutdown(backend_fd, SHUT_WR)` to tell the backend the client is done sending data, but keeps reading from the backend until it finishes sending its response.
-2. The `connection_pair_t` is only destroyed and memory freed when **both** sides have sent EOF **and** both ring buffers are completely empty.
-3. Fatal errors (`ECONNRESET`, `EPIPE`) instantly kill the pair and drop both sockets.
-
----
-
-## 5. Extensibility Roadmap
-
-The codebase is currently in Phase 3 of its evolution. The architecture strictly isolates concerns to ensure future phases require extending logic, not rewriting it:
-
-- **Load Balancing (`lb.c`)**: Currently acts as a stub. In Phase 4, the config will populate multiple backends per service, and the stub will be replaced with Round Robin and Least-Connection algorithms.
-- **Health Checks (`health.c`)**: In Phase 5, a dedicated `timerfd` will be attached to the event loop. The `fd_handler` will periodically ping backends and toggle their `healthy` boolean in the `backend` struct. The Load Balancer automatically skips unhealthy nodes.
-- **Observability (`stats.c`)**: Because all connections pass through `connection_on_event`, we can atomically increment global throughput and active connection metrics without adding locks.
+docs/
+  architecture.md This document
+```
