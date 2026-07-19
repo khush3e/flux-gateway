@@ -163,7 +163,7 @@ static void handle_hot_reload(const char *path) {
             old_svc->max_conn_rate = new_svc->max_conn_rate;
             
             if (old_svc->max_conn_rate > 0 && !g_listener_ctxs[i].rl) {
-                g_listener_ctxs[i].rl = ratelimit_create(old_svc->max_conn_rate, 1024);
+                g_listener_ctxs[i].rl = ratelimit_create(old_svc->max_conn_rate, g_cfg->max_conn_rate_ips);
             } else if (old_svc->max_conn_rate == 0 && g_listener_ctxs[i].rl) {
                 ratelimit_destroy(g_listener_ctxs[i].rl);
                 g_listener_ctxs[i].rl = NULL;
@@ -291,7 +291,8 @@ static void on_client_accept(int fd, uint32_t events, void *ctx) {
         b->active_connections++;
 
         int is_connecting = (errno == EINPROGRESS) ? 1 : 0;
-        connection_pair_t *pair = connection_create(g_loop, client_fd, backend_fd, is_connecting, b, stats);
+        connection_pair_t *pair = connection_create(g_loop, client_fd, backend_fd, is_connecting, b, stats,
+                                                    g_cfg->buffer_initial_size, g_cfg->buffer_max_size);
         if (!pair) {
             log_error("Failed to allocate connection pair");
             b->active_connections--;
@@ -316,7 +317,8 @@ void worker_run(int id, gateway_config *cfg) {
     
     setup_signals();
 
-    g_loop = event_loop_create(1024);
+    int max_fds = (g_cfg->max_connections > 0) ? (g_cfg->max_connections * 2 + 1024) : 10000;
+    g_loop = event_loop_create(max_fds);
     if (!g_loop) {
         log_error("Worker %d failed to create event loop", id);
         exit(1);
@@ -340,7 +342,7 @@ void worker_run(int id, gateway_config *cfg) {
         
         g_listener_ctxs[i].svc = svc;
         g_listener_ctxs[i].stats = g_stats;
-        g_listener_ctxs[i].rl = (svc->max_conn_rate > 0) ? ratelimit_create(svc->max_conn_rate, 1024) : NULL;
+        g_listener_ctxs[i].rl = (svc->max_conn_rate > 0) ? ratelimit_create(svc->max_conn_rate, g_cfg->max_conn_rate_ips) : NULL;
 
         g_listen_fds[i] = create_listener(svc->listen_port);
         if (g_listen_fds[i] < 0) {
@@ -408,7 +410,7 @@ void worker_run(int id, gateway_config *cfg) {
         time_t now = time(NULL);
         if (now - last_tick >= 1) {
             last_tick = now;
-            connection_check_all_timeouts(g_cfg->idle_timeout);
+            connection_check_all_timeouts(g_cfg->idle_timeout, g_cfg->connect_timeout);
             for (int i = 0; i < g_cfg->service_count; i++) {
                 if (g_listener_ctxs[i].rl) ratelimit_tick(g_listener_ctxs[i].rl);
             }

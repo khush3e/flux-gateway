@@ -112,6 +112,7 @@ void health_on_probe_event(int fd, uint32_t events, void *ctx) {
         record_failure(svc, b);
     }
 
+    b->probe_ctx = NULL;
     free(pc);
 }
 
@@ -136,8 +137,22 @@ void health_check_maybe_tick(health_checker_t *hc) {
         for (int bi = 0; bi < svc->backend_count; bi++) {
             backend *b = svc->backends[bi];
 
-            /* Skip if a probe is already in-flight for this backend */
-            if (b->probe_fd != -1) continue;
+            /* Check if a probe is already in-flight for this backend */
+            if (b->probe_fd != -1) {
+                double elapsed_probe = timespec_diff_sec(&now, &b->probe_start);
+                if (elapsed_probe >= (double)svc->health_timeout) {
+                    /* Probe timed out */
+                    event_loop_del(hc->loop, b->probe_fd);
+                    close(b->probe_fd);
+                    b->probe_fd = -1;
+                    record_failure(svc, b);
+                    if (b->probe_ctx) {
+                        free(b->probe_ctx);
+                        b->probe_ctx = NULL;
+                    }
+                }
+                continue;
+            }
 
             /* Issue a non-blocking connect probe */
             int probe_fd = connect_to_backend(b->host, b->port);
@@ -167,6 +182,8 @@ void health_check_maybe_tick(health_checker_t *hc) {
             }
 
             b->probe_fd = probe_fd;
+            b->probe_start = now;
+            b->probe_ctx = pc;
         }
     }
 }
@@ -184,9 +201,10 @@ void health_checker_destroy(health_checker_t *hc) {
                 event_loop_del(hc->loop, b->probe_fd);
                 close(b->probe_fd);
                 b->probe_fd = -1;
-                /* Note: the corresponding probe_ctx_t is leaked here.
-                 * Acceptable at shutdown — process is about to exit.
-                 * Phase 7 can add a cleanup list if needed. */
+                if (b->probe_ctx) {
+                    free(b->probe_ctx);
+                    b->probe_ctx = NULL;
+                }
             }
         }
     }

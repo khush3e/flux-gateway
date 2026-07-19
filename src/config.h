@@ -24,6 +24,8 @@ typedef struct {
     int      consecutive_failures;
     int      consecutive_successes;
     int      probe_fd;            // -1 = no probe in-flight, else the probe socket fd
+    struct timespec probe_start;  // monotonic time when probe was started
+    void     *probe_ctx;          // pointer to probe context for cleanup on timeout
 
     /* Stats (Phase 6) */
     uint64_t bytes_in;
@@ -78,6 +80,10 @@ typedef struct {
     int             max_connections;  // 0 = unlimited. Global cap.
     int             drain_timeout;    // seconds, default 30
     int             idle_timeout;     // seconds, 0 = disabled. Close idle connections.
+    int             connect_timeout;      // seconds, default 3
+    int             max_conn_rate_ips;    // default 1024
+    int             buffer_initial_size;  // default 4096
+    int             buffer_max_size;      // default 65536
     
     /* Phase 8 (Multi-Process) */
     int             workers;          // 0 = auto (defaults to CPU count)

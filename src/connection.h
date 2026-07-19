@@ -36,7 +36,7 @@ typedef struct connection_pair connection_pair_t;
  */
 connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd,
                                      int backend_is_connecting, backend *b,
-                                     stats_t *stats);  /* Phase 6: pass NULL to disable stats */
+                                     stats_t *stats, int buf_init, int buf_max);
 
 /**
  * Handle ready events triggered by the event loop for a specific descriptor
@@ -50,8 +50,8 @@ void connection_on_event(connection_pair_t *pair, int fd, uint32_t events);
 time_t connection_last_activity(const connection_pair_t *pair);
 
 /* Called from the main loop tick — checks all active connections and closes
- * any that have been idle for > timeout_secs. Pass 0 to disable. */
-void connection_check_all_timeouts(int timeout_secs);
+ * any that have exceeded timeouts. Pass 0 to disable. */
+void connection_check_all_timeouts(int idle_timeout_secs, int connect_timeout_secs);
 
 /**
  * Close both descriptors, unregister them from the event loop, and free memory.

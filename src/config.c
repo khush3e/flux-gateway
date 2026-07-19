@@ -76,6 +76,14 @@ static void apply_global_key(gateway_config *cfg, const char *key, const char *v
         cfg->drain_timeout = atoi(val);
     } else if (strcmp(key, "idle_timeout") == 0) {
         cfg->idle_timeout = atoi(val);
+    } else if (strcmp(key, "connect_timeout") == 0) {
+        cfg->connect_timeout = atoi(val);
+    } else if (strcmp(key, "max_conn_rate_ips") == 0) {
+        cfg->max_conn_rate_ips = atoi(val);
+    } else if (strcmp(key, "buffer_initial_size") == 0) {
+        cfg->buffer_initial_size = atoi(val);
+    } else if (strcmp(key, "buffer_max_size") == 0) {
+        cfg->buffer_max_size = atoi(val);
     } else if (strcmp(key, "workers") == 0) {
         cfg->workers = atoi(val);
     }
@@ -94,6 +102,11 @@ gateway_config *config_load(const char *path) {
         fclose(fp);
         return NULL;
     }
+
+    cfg->connect_timeout = 3;
+    cfg->max_conn_rate_ips = 1024;
+    cfg->buffer_initial_size = 4096;
+    cfg->buffer_max_size = 65536;
 
     service_config *current_svc = NULL;
     char line[1024];

@@ -76,7 +76,7 @@ static void update_event_masks(connection_pair_t *pair) {
 
 connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int backend_fd,
                                      int backend_is_connecting, backend *b,
-                                     stats_t *stats) {
+                                     stats_t *stats, int buf_init, int buf_max) {
     connection_pair_t *pair = calloc(1, sizeof(*pair));
     if (!pair) {
         perror("calloc connection_pair");
@@ -102,8 +102,8 @@ connection_pair_t *connection_create(event_loop_t *loop, int client_fd, int back
     }
     g_conn_list_head = pair;
 
-    pair->c2b_buf = buffer_create(4096, 65536);
-    pair->b2c_buf = buffer_create(4096, 65536);
+    pair->c2b_buf = buffer_create(buf_init, buf_max);
+    pair->b2c_buf = buffer_create(buf_init, buf_max);
     if (!pair->c2b_buf || !pair->b2c_buf) {
         if (pair->c2b_buf) buffer_free(pair->c2b_buf);
         if (pair->b2c_buf) buffer_free(pair->b2c_buf);
@@ -283,16 +283,20 @@ time_t connection_last_activity(const connection_pair_t *pair) {
     return pair ? pair->last_activity : 0;
 }
 
-void connection_check_all_timeouts(int timeout_secs) {
-    if (timeout_secs <= 0) return;
+void connection_check_all_timeouts(int idle_timeout_secs, int connect_timeout_secs) {
+    if (idle_timeout_secs <= 0 && connect_timeout_secs <= 0) return;
     
     time_t now = time(NULL);
     connection_pair_t *curr = g_conn_list_head;
     while (curr) {
         connection_pair_t *next = curr->next;
-        if (now - curr->last_activity > (time_t)timeout_secs) {
-            log_debug("Closing idle connection (client_fd=%d, backend_fd=%d)", 
-                     curr->client_fd, curr->backend_fd);
+        
+        int is_connecting = curr->backend_connecting;
+        int active_timeout = is_connecting ? connect_timeout_secs : idle_timeout_secs;
+        
+        if (active_timeout > 0 && now - curr->last_activity > (time_t)active_timeout) {
+            log_debug("Closing connection due to timeout (client_fd=%d, backend_fd=%d, connecting=%d)", 
+                     curr->client_fd, curr->backend_fd, is_connecting);
             connection_close(curr);
         }
         curr = next;
